@@ -3,6 +3,7 @@ import multiprocessing
 import multiprocessing.connection
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 
@@ -13,6 +14,12 @@ OPT = os.environ.get("GOOSE_OPT", "-O2")
 def build(name):
     subprocess.run([ROOT/"build.sh", f"src/{name}.goose"], cwd=ROOT, check=True)
     return ROOT/f"build/{name}{OPT}.elf"
+
+
+def scripts_by_name():
+    """The numbers of ucd::SC_*, by ISO 15924 code."""
+    source = (ROOT/"src/text/unicode_tables.goose").read_text()
+    return {m[1].capitalize(): int(m[2]) for m in re.finditer(r"const SC_(\w+): \w+ = (\d+)", source)}
 
 
 def words(values):

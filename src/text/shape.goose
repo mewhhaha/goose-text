@@ -7,8 +7,10 @@ namespace shaper;
 //   shaper::prepare(face,coords,options,features,plan);     // once per font and script
 //   shaper::shape(face,coords,plan,text,clusters,buffer);   // for each run
 import std;
+import math;
 import text.sfnt;
 import text.vary;
+import text.cff;
 import text.outline;
 import text.layout;
 import text.unicode;
@@ -324,6 +326,12 @@ fn emit(b: otl::Buffer&, cp: i64, id: i64) {
 }
 inline fn take(b: otl::Buffer&, id: i64) { b.glyphs[b.at].id = id as! i32; otl::next(b); }
 
+// A selector no glyph was found for stops acting as a mark.
+fn take_selector(f: const sfnt::Face&, b: otl::Buffer&) {
+    b.glyphs[b.at].traits &= ~otl::COMBINING as! i32;
+    take(b,sfnt::glyph(f,b.glyphs[b.at].cp));
+}
+
 recursive fn split(f: const sfnt::Face&, b: otl::Buffer&, cp: i64, shortest: bool) -> bool {
     let a,z = convert::split(cp);
     if a == cp { return false; }
@@ -380,9 +388,9 @@ fn normalize(f: const sfnt::Face&, plan: const Plan&, b: otl::Buffer&) {
                     b.at += 1;
                 } else {
                     take(b,sfnt::glyph(f,b.glyphs[b.at].cp));
-                    take(b,sfnt::glyph(f,b.glyphs[b.at].cp));
+                    take_selector(f,b);
                 }
-                while b.at < end && is_selector(b.glyphs[b.at].cp) { take(b,sfnt::glyph(f,b.glyphs[b.at].cp)); }
+                while b.at < end && is_selector(b.glyphs[b.at].cp) { take_selector(f,b); }
             } else { take(b,sfnt::glyph(f,b.glyphs[b.at].cp)); }
             end += b.len-extra;
         }
@@ -710,7 +718,7 @@ fn place(f: const sfnt::Face&, coords: const i32[:], plan: const Plan&, b: otl::
     }
     if plan.use_kern { if backward { reverse(b.glyphs[..b.len]); } kern(f,b); if backward { reverse(b.glyphs[..b.len]); } }
     // Marks take no room of their own.
-    let shift = !plan.use_gpos && !plan.use_kern && !backward;
+    let shift = !plan.use_gpos && !backward;
     if plan.kind != HANGUL {
         for &g in b.glyphs[..b.len] {
             if g.kind&otl::MARK == 0 { continue; }
@@ -723,6 +731,7 @@ fn place(f: const sfnt::Face&, coords: const i32[:], plan: const Plan&, b: otl::
         if otl::trait(g,otl::IGNORABLE) && !otl::trait(g,otl::SUBSTITUTED) { g.advance = 0; g.x = 0; }
     }
     otl::settle(b,p);
+    if !plan.use_gpos && plan.kind != HANGUL && plan.kind != THAI { stack_marks(f,coords,backward,b); }
     var n: i64 = 0;
     for i in b.len {
         if otl::trait(b.glyphs[i],otl::IGNORABLE) && !otl::trait(b.glyphs[i],otl::SUBSTITUTED) {
@@ -746,6 +755,108 @@ fn space_advance(f: const sfnt::Face&, coords: const i32[:], space: i64, own: i6
         for c in ['.',','] { let g = sfnt::glyph(f,c); if g != 0 { return outline::advance(f,g,coords); } }
     }
     return own;
+}
+
+// ---- marks in fonts without GPOS
+
+// Where a mark goes, as a combining class of 200 or more, from its class
+// after mark_order.
+fn mark_side(cp: i64, order: i64) -> i64 {
+    if order >= 200 { return order; }
+    if cp>>8 == 0x0E {
+        if order == 0 {
+            if cp == 0xE31 || (cp >= 0xE34 && cp <= 0xE37) || cp == 0xE47 || (cp >= 0xE4C && cp <= 0xE4E) { return 232; }
+            if cp == 0xEB1 || (cp >= 0xEB4 && cp <= 0xEB7) || cp == 0xEBB || cp == 0xECC || cp == 0xECD { return 230; }
+            if cp == 0xEBC { return 220; }
+        } else if cp == 0xE3A { return 222; }
+    }
+    // Hebrew points, then Arabic and Syriac marks, Thai, Lao and Tibetan.
+    if order >= 10 && order <= 26 {
+        return [232,228,12,214,228,220,220,220,220,220,220,220,220,220,220,220,230][order-10];
+    }
+    if order == 29 || order == 32 { return 220; }
+    if order >= 27 && order <= 36 { return 230; }
+    if order == 3 { return 222; }
+    if order == 107 { return 232; }
+    if order == 118 || order == 129 || order == 132 { return 220; }
+    if order == 122 || order == 130 { return 230; }
+    return order;
+}
+
+fn box_of(f: const sfnt::Face&, id: i64, coords: const i32[:], path: cff::Segment[>..]&) -> outline::Box, bool {
+    path.clear();
+    let ok = outline::draw(f,id,coords,path);
+    var box = outline::bounds(path);
+    box.left = floor(box.left); box.bottom = floor(box.bottom); box.right = ceil(box.right); box.top = ceil(box.top);
+    return box, ok;
+}
+
+// Place marks around their letters by the glyphs' extents.
+fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: otl::Buffer&) {
+    var path: cff::Segment[>..] = [];
+    let gap = f.units/16;
+    var i: i64 = 0;
+    while i < b.len {
+        let base = i;
+        i += 1;
+        if combines(b.glyphs[base]) { continue; }
+        while i < b.len && (combines(b.glyphs[i]) || otl::trait(b.glyphs[i],otl::IGNORABLE)) { i += 1; }
+        if i == base+1 { continue; }
+        let letter .= b.glyphs[base];
+        let own, ok = box_of(f,letter.id,coords,path);
+        if !ok { continue; }
+        let parts: i64 = if letter.whole { letter.part } else { 1 };
+        let top = floor(own.top) as! i64 + letter.y;
+        let bottom = floor(own.bottom) as! i64 + letter.y;
+        var up = top; var down = bottom;
+        var left: i64 = 0; let advance = outline::advance(f,letter.id,coords); var width = advance;
+        var last_part: i64 = -1; var last_side: i64 = 255;
+        var offset: i64 = if backward { 0 } else { -letter.advance };
+        for j in base+1..i {
+            let g .= b.glyphs[j];
+            let side = mark_side(g.cp,g.order);
+            if side == 0 {
+                offset += if backward { g.advance } else { -g.advance };
+                continue;
+            }
+            if parts > 1 {
+                var part = otl::part_index(g)-1;
+                if letter.ligature == 0 || letter.ligature != g.ligature || part < 0 || part >= parts { part = parts-1; }
+                if part != last_part {
+                    last_part = part; last_side = 255;
+                    left = (if backward { parts-1-part } else { part })*advance/parts;
+                    width = advance/parts;
+                }
+            }
+            if side != last_side { last_side = side; up = top; down = bottom; }
+            let mark, drawn = box_of(f,g.id,coords,path);
+            if drawn {
+                let from = mark.left as! i64; let size = mark.right as! i64 - from;
+                let low = mark.bottom as! i64; let high = mark.top as! i64;
+                g.x = (if side == 233 || side == 234 { left+(if backward { 0 } else { width })-size/2-from }
+                    else if side == 200 || side == 218 || side == 228 { left-from }
+                    else if side == 216 || side == 222 || side == 232 { left+width-size-from }
+                    else { left+(width-size)/2-from }) as! i32;
+                var y: i64 = 0;
+                if side == 233 || side == 218 || side == 220 || side == 222 || side == 200 || side == 202 {
+                    if side != 200 && side != 202 { down -= gap; }
+                    y = down-high;
+                    // Never lift a mark that belongs below.
+                    if y > 0 { down -= y; y = 0; }
+                    down -= high-low;
+                } else if side >= 214 && side <= 234 {
+                    if side != 214 && side != 216 { up += gap; }
+                    y = up-low;
+                    // Nor drop one that belongs above by much.
+                    if y <= 0 { let half = -y/2; up += half; y += half; }
+                    up += high-low;
+                }
+                g.y = y as! i32;
+            }
+            g.advance = 0;
+            g.x += offset as! i32;
+        }
+    }
 }
 
 // ---- the kern table

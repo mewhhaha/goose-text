@@ -1,13 +1,12 @@
 """Compare metrics, outlines and shaping with HarfBuzz on pinned fonts."""
 import importlib.metadata
 import random
-import re
 import unicodedata
 
 import uharfbuzz as hb
 
 import fetch
-from probe import Checks, build, parallel, run, words
+from probe import Checks, build, parallel, run, scripts_by_name, words
 
 HARFBUZZ = "0.57.0"     # uharfbuzz release, which carries HarfBuzz 15.0.0
 if importlib.metadata.version("uharfbuzz") != HARFBUZZ:
@@ -93,15 +92,19 @@ def metrics(font):
 
 
 def simplify(path):
-    """Drop contours of one point, and last sides that closing implies."""
-    for i, s in reversed(list(enumerate(path))):
-        if s[0] == 4 and i and path[i-1][0] == 1:
-            start = next(p for p in reversed(path[:i]) if p[0] == 0)
-            if path[i-1][1:] == start[1:]:
-                del path[i-1]
-    for i in reversed(range(1, len(path))):
-        if i < len(path) and path[i][0] == 4 and path[i-1][0] == 0:
-            del path[i-1:i+1]
+    """Drop last sides that closing implies, and contours of one point."""
+    out, start = [], 0
+    for s in path:
+        if s[0] == 0:
+            start = len(out)
+        if s[0] == 4:
+            while out[-1][0] == 1 and out[-1][1:] == out[start][1:]:
+                out.pop()
+            if len(out) == start+1:
+                out.pop()
+                continue
+        out.append(s)
+    path[:] = out
 
 
 def outlines(font):
@@ -170,6 +173,7 @@ SHAPED = [
     (("noto", "NotoNastaliqUrdu-Regular.ttf", 0, {}), "Arab", []),
     (("noto", "NotoSans-Regular.ttf", 0, {}), "Latn Cyrl Grek", []),
     (("ezra", "SILEOT.ttf", 0, {}), "Hebr", []),
+    (("noto", "NotoSansSymbols-Regular.ttf", 0, {}), "Latn Zyyy", []),      # no GPOS
     (("noto", "NotoSansHebrew-Regular.ttf", 0, {}), "Hebr", []),
     (("garuda", "Garuda.otf", 0, {}), "Thai Latn", []),
     (("noto", "NotoSansThai-Regular.ttf", 0, {}), "Thai", []),
@@ -207,7 +211,7 @@ def scatter(lines, seed, count):
 def shaping(spec, scripts, features):
     package, name, index, design = spec
     f = Font(package, name, index, **design)
-    numbers = script_numbers()
+    numbers = scripts_by_name()
     for script in scripts.split():
         lines = TEXTS[script]+[w for line in TEXTS[script] for w in line.split()]
         texts = [(t, "") for t in lines+list(scatter(TEXTS[script], script, 1500))]
@@ -241,11 +245,6 @@ def shaping(spec, scripts, features):
                 continue
             cases.append((f"{ascii(t)} {x}", want, got))
         checks.equal(f"shaping {script}, {f.title}", cases)
-
-
-def script_numbers():
-    source = (fetch.ROOT/"src/text/unicode_tables.goose").read_text()
-    return {m[1].capitalize(): int(m[2]) for m in re.finditer(r"const SC_(\w+): \w+ = (\d+)", source)}
 
 
 def fonts():
