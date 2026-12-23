@@ -19,9 +19,9 @@ def words(values):
     return struct.pack(f"<{len(values)}I", *(v & 0xFFFFFFFF for v in values))
 
 
-def run(program, requests):
+def run(program, requests, prefix=b""):
     """Each request is (operation, argument, values). Returns lists of words."""
-    data = b"".join(words([op, arg, len(values)])+words(values) for op, arg, values in requests)
+    data = prefix+b"".join(words([op, arg, len(values)])+words(values) for op, arg, values in requests)
     done = subprocess.run([program], input=data, stdout=subprocess.PIPE, check=True)
     out = struct.unpack(f"<{len(done.stdout)//4}I", done.stdout)
     replies, at = [], 0
