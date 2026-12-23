@@ -20,6 +20,10 @@ inline fn u32_at(t: const u8[:], at: i64) -> i64 { return u16_at(t,at)<<16 | u16
 inline fn i32_at(t: const u8[:], at: i64) -> i64 { return i16_at(t,at)*65536+u16_at(t,at+2); }
 fn tag(s: const u8[:]) -> i64 { return u32_at(s,0); }
 
+// A number computed from a font, as an integer. Values that no font has a use
+// for become 0, so that sums of a few of these cannot overflow.
+fn whole(v: f64) -> i64 { return if v > -2147483648.0 && v < 2147483648.0 { v as! i64 } else { 0 }; }
+
 // The rest of a table from an offset, or nothing where that is null.
 fn sub(t: const u8[:], at: i64) -> const u8[:] {
     return if at <= 0 || at >= t.len { t[..0] } else { t[at..] };

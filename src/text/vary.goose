@@ -15,7 +15,7 @@ fn axis(f: const sfnt::Face&, i: i64) -> Axis {
     return Axis {tag:sfnt::u32_at(f.fvar,p),least:fixed(f.fvar,p+4),normal:fixed(f.fvar,p+8),most:fixed(f.fvar,p+12)};
 }
 
-fn rounded(x: f64) -> i64 { return floor(x+0.5) as! i64; }
+fn rounded(x: f64) -> i64 { return sfnt::whole(floor(x+0.5)); }
 
 struct Setting { tag: i64, value: f64 }
 

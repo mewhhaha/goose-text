@@ -31,7 +31,8 @@ not.
 * **Fonts and shaping:** characters, advances, outlines and shaped text are
   compared with HarfBuzz 15 on 23 pinned fonts. The text is about 86,000 real
   and randomly assembled strings in 16 scripts, plus symbols.
-* **Damaged fonts:** 8,000 corrupted fonts must neither crash nor hang.
+* **Damaged fonts:** 8,000 randomly corrupted fonts, and six written to
+  break one limit each, must neither crash nor hang.
 
 Both the `-O0` and `-O2` builds run the full set.
 

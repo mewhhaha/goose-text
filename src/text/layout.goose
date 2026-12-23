@@ -55,6 +55,8 @@ root struct Buffer {
     len: i64 = 0,
     serial: i64 = 0,
     budget: i64 = 0,        // lookups left before a hostile font is stopped
+    work: i64 = 0,          // and rules left to compare
+    limit: i64 = 0,         // the most glyphs a run may grow to
     last_base: i64 = -1,
     base_until: i64 = 0,
     present: Filter = Filter {},    // the glyphs, while known
@@ -498,6 +500,7 @@ recursive fn context(f: const sfnt::Face&, p: Pass&, b: Buffer&, t: const u8[:],
     if which >= sfnt::u16_at(t,sets) { return false; }
     let set = at16(t,sets+2+2*which);
     for i in sfnt::u16_at(set,0) {
+        if b.work <= 0 { return false; }
         let r = at16(set,2+2*i);
         if !chained {
             let n = sfnt::u16_at(r,0);
@@ -518,6 +521,8 @@ recursive fn context(f: const sfnt::Face&, p: Pass&, b: Buffer&, t: const u8[:],
 // Match one contextual rule and run the lookups it names.
 recursive fn rule(f: const sfnt::Face&, p: Pass&, b: Buffer&, how: i64, left: const u8[:], middle: const u8[:], right: const u8[:],
                   r: const u8[:], back: i64, back_at: i64, n: i64, input_at: i64, ahead: i64, ahead_at: i64, records: i64, records_at: i64) -> bool {
+    b.work -= 1;
+    if b.work < 0 { return false; }
     // Most rules fail on the next glyph, so look at that before the rest.
     if n > 1 { if after(f,p,b,b.at,false,how,middle,sfnt::u16_at(r,input_at)) < 0 { return false; } }
     else if ahead > 0 && after(f,p,b,b.at,true,how,right,sfnt::u16_at(r,ahead_at)) < 0 { return false; }
@@ -587,6 +592,7 @@ fn replace(f: const sfnt::Face&, p: const Pass&, b: Buffer&, t: const u8[:], kin
     if kind == 2 {
         if n == 0 { drop(b); return true; }
         if n == 1 { substitute(f,g,sfnt::u16_at(set,2),0); next(b); return true; }
+        if b.done+b.len-b.at+n > b.limit { return false; }
         reserve(b,n);
         let from = b.glyphs[b.at];
         let guess = if from.kind&LIGATURE != 0 { BASE } else { 0 };
@@ -610,6 +616,8 @@ fn replace(f: const sfnt::Face&, p: const Pass&, b: Buffer&, t: const u8[:], kin
     }
     if kind != 4 { return false; }
     for i in n {
+        b.work -= 1;
+        if b.work < 0 { return false; }
         let r = at16(set,2+2*i);
         let count = sfnt::u16_at(r,2);
         if count == 1 { substitute(f,g,sfnt::u16_at(r,0),0); next(b); return true; }

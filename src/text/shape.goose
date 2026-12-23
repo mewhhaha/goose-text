@@ -682,6 +682,8 @@ fn shape(f: const sfnt::Face&, coords: const i32[:], plan: Plan&, text: const u3
     b.done = 0; b.at = 0; b.serial = 0; b.known = false;
     b.len = text.len;
     b.budget = max(16384,text.len*1024);
+    b.work = max(1<<22,text.len*16384);
+    b.limit = max(16384,text.len*64);
     for cp,i in text {
         var g = otl::Glyph {cluster:clusters[i],mask:ALL as! u32};
         describe(g,cp);
@@ -829,8 +831,8 @@ fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: ot
         let own, ok = box_of(f,letter.id,coords,path);
         if !ok { continue; }
         let parts: i64 = if letter.whole { letter.part } else { 1 };
-        let top = floor(own.top) as! i64 + letter.y;
-        let bottom = floor(own.bottom) as! i64 + letter.y;
+        let top = sfnt::whole(own.top) + letter.y;
+        let bottom = sfnt::whole(own.bottom) + letter.y;
         var up = top; var down = bottom;
         var left: i64 = 0; let advance = outline::advance(f,letter.id,coords); var width = advance;
         var last_part: i64 = -1; var last_side: i64 = 255;
@@ -854,8 +856,8 @@ fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: ot
             if side != last_side { last_side = side; up = top; down = bottom; }
             let mark, drawn = box_of(f,g.id,coords,path);
             if drawn {
-                let from = mark.left as! i64; let size = mark.right as! i64 - from;
-                let low = mark.bottom as! i64; let high = mark.top as! i64;
+                let from = sfnt::whole(mark.left); let size = sfnt::whole(mark.right) - from;
+                let low = sfnt::whole(mark.bottom); let high = sfnt::whole(mark.top);
                 g.x = (if side == 233 || side == 234 { left+(if backward { 0 } else { width })-size/2-from }
                     else if side == 200 || side == 218 || side == 228 { left-from }
                     else if side == 216 || side == 222 || side == 232 { left+width-size-from }

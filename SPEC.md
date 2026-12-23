@@ -17,8 +17,9 @@ have.
 
 A `sfnt::Face` borrows the font file's bytes. Every read is bounds-checked and
 yields zero outside the table, so a damaged font gives wrong glyphs rather
-than a trap. Work is limited too: component depth, charstring steps and the
-number of lookups a run may try.
+than a trap. Work is limited too: component depth, charstring steps, the
+lookups and rules a run may try, and its glyphs, to 64 for each character or
+16,384 if that is more.
 
 | Area | Supported |
 |---|---|

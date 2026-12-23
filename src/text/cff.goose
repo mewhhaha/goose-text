@@ -102,10 +102,10 @@ fn dict(t: const u8[:]) -> Dict {
             continue;
         }
         if op == 12 { op = 256+sfnt::u8_at(t,at); at += 1; }
-        let last = if n > 0 { stack[n-1] as! i64 } else { 0 };
+        let last = if n > 0 { sfnt::whole(stack[n-1]) } else { 0 };
         if op == 15 { d.charset = last; }
         else if op == 17 { d.chars = last; }
-        else if op == 18 && n >= 2 { d.private_size = stack[n-2] as! i64; d.private_at = last; }
+        else if op == 18 && n >= 2 { d.private_size = sfnt::whole(stack[n-2]); d.private_at = last; }
         else if op == 19 { d.subrs = last; }
         else if op == 22 { d.group = last; }
         else if op == 24 { d.store = last; }
@@ -200,7 +200,7 @@ fn draw(f: const sfnt::Face&, g: i64, coords: const i32[:], out: Segment[>..]&) 
     if g >= chars.count { return false; }
     var font = top;
     if top.fonts != 0 { font = dict(entry(t,index(t,top.fonts,f.cff2),font_of(t,top.select,g))); }
-    if font.private_at < 0 || font.private_size < 0 || font.private_at+font.private_size > t.len { return false; }
+    if font.private_at < 0 || font.private_size < 0 || font.private_size > t.len-font.private_at { return false; }
     let own = dict(t[font.private_at..font.private_at+font.private_size]);
     var p = Pen {
         matrix:[1.0,0.0,0.0,1.0,0.0,0.0],plain:true,store:top.store,group:own.group,globals:globals,
@@ -290,7 +290,7 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
             p.n -= 1;
             let from = if op == 10 { p.locals } else { p.globals };
             let bias: i64 = if from.count < 1240 { 107 } else if from.count < 33900 { 1131 } else { 32768 };
-            let id = (p.stack[p.n] as! i64)+bias;
+            let id = sfnt::whole(p.stack[p.n])+bias;
             if id < 0 || id >= from.count || !run(f,entry(f.cff,from,id),coords,p,depth+1,out) { return false; }
             continue;
         }
@@ -301,8 +301,8 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
                 p.accented = true;
                 let k = p.n-4;
                 let dx = p.stack[k]; let dy = p.stack[k+1];
-                let base = standard_glyph(f.cff,p.charset,p.stack[k+2] as! i64,p.chars.count);
-                let accent = standard_glyph(f.cff,p.charset,p.stack[k+3] as! i64,p.chars.count);
+                let base = standard_glyph(f.cff,p.charset,sfnt::whole(p.stack[k+2]),p.chars.count);
+                let accent = standard_glyph(f.cff,p.charset,sfnt::whole(p.stack[k+3]),p.chars.count);
                 if base < 0 || accent < 0 { return false; }
                 for part in 2 {
                     close(p,out);
@@ -317,7 +317,7 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
             return true;
         }
         if op == 16 && f.cff2 { if !blend(f,coords,p) { return false; } continue; }
-        if op == 15 && f.cff2 { if p.n > 0 { p.group = p.stack[p.n-1] as! i64; } p.n = 0; continue; }
+        if op == 15 && f.cff2 { if p.n > 0 { p.group = sfnt::whole(p.stack[p.n-1]); } p.n = 0; continue; }
         if op == 12 {
             let sub = sfnt::u8_at(code,i);
             i += 1;
@@ -404,7 +404,7 @@ fn flex(p: Pen&, op: i64, out: Segment[>..]&) -> bool {
 fn blend(f: const sfnt::Face&, coords: const i32[:], p: Pen&) -> bool {
     if p.n < 1 { return false; }
     p.n -= 1;
-    let count = p.stack[p.n] as! i64;
+    let count = sfnt::whole(p.stack[p.n]);
     let store = sfnt::sub(f.cff,p.store+2);
     if p.store == 0 || p.group < 0 || p.group >= sfnt::u16_at(store,6) { return false; }
     let data = sfnt::sub(store,sfnt::u32_at(store,8+4*p.group));
