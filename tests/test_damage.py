@@ -6,6 +6,7 @@ import fetch
 from probe import Checks, build, parallel, scripts_by_name, words
 
 PROGRAM = build("font_probe")
+fetch.fonts()
 FONTS = [("cantarell", "Cantarell-VF.otf"), ("garuda", "Garuda.otf"), ("ezra", "SILEOT.ttf"), ("noto", "NotoSansNKo-Regular.ttf"),
          ("noto", "NotoSansSyriac-Regular.ttf"), ("noto", "NotoNastaliqUrdu-Regular.ttf"), ("garamond", "EBGaramond08-Regular.otf"),
          ("noto", "NotoSansThai-Regular.ttf")]

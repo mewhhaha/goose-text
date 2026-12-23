@@ -13,6 +13,7 @@ if importlib.metadata.version("uharfbuzz") != HARFBUZZ:
     raise SystemExit(f"install uharfbuzz=={HARFBUZZ}")
 
 PROGRAM = build("font_probe")
+fetch.fonts()
 checks = Checks()
 
 
@@ -247,13 +248,13 @@ def shaping(spec, scripts, features):
         checks.equal(f"shaping {script}, {f.title}", cases)
 
 
-def fonts():
+def pinned():
     for package, name, design in FONTS:
         yield lambda p=package, n=name, d=design: Font(p, n, **d)
     yield cjk
 
 
 parts = [lambda s=s: shaping(*s) for s in SHAPED]
-for make in fonts():
+for make in pinned():
     parts += [lambda m=make: (characters(m), metrics(m)), lambda m=make: outlines(m)]
 parallel(checks, *parts)

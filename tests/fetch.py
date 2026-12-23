@@ -64,3 +64,9 @@ def font(package, name):
     if len(found) != 1:
         raise SystemExit(f"{package} has {len(found)} files named {name}")
     return found[0]
+
+
+def fonts():
+    """Download every package, before parallel parts of a test need them."""
+    for name in DEBS:
+        deb(name)

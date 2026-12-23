@@ -47,7 +47,7 @@ class Checks:
     def equal(self, title, cases):
         """cases: (description, expected, actual)."""
         bad = [c for c in cases if c[1] != c[2]]
-        print(f"{'FAIL' if bad else 'ok  '} {title}: {len(cases)-len(bad)}/{len(cases)}", flush=True)
+        print(f"{'FAIL' if bad else 'ok  '} {title}: {len(cases)-len(bad)}/{len(cases)}\n", end="", flush=True)
         for what, expected, actual in bad[:5]:
             print(f"     {what}\n       expected {expected}\n       actual   {actual}")
         self.failed |= bool(bad) or not cases
