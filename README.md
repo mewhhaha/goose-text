@@ -37,7 +37,7 @@ Both the `-O0` and `-O2` builds run the full set.
 
 ## Speed
 
-Shaping is about **three to eight times slower than HarfBuzz**. These are
+Shaping is about **two to eight times slower than HarfBuzz**. These are
 nanoseconds per character for one 200,000-character run, measured once on a
 shared 4-CPU cloud machine, so read them as rough:
 
