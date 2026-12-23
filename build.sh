@@ -27,9 +27,9 @@ unpack() {
 
 goosew=${GOOSEW:-}
 if [[ -z "$goosew" ]]; then
-    pkg=goose-to-wasm-v2026.6-15-linux-x64
-    sha=01ee2b7e7c26166ecaed89ef3fa690d5f00411f88326e3c1eb3ab3c0d8dbc1b0
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-15/$pkg.tar.gz" "$sha"
+    pkg=goose-to-wasm-v2026.6-19-linux-x64
+    sha=3e54da89c416bca3ab44ab0b489aab21577efb2eaa9020f145a6cea180f0a204
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-19/$pkg.tar.gz" "$sha"
     goosew="build/tools/$sha/$pkg/bin/goosew"
 fi
 wtime=${WTIME_AOT:-}
@@ -42,7 +42,11 @@ fi
 if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose src/example.goose; fi
 for source in "$@"; do
     out="build/$(basename "$source" .goose)$opt"
+    # With several jobs, this goosew can miss a lifetime error in functions that
+    # call each other: https://github.com/mewhhaha/goose-to-wasm/pull/62
+    "$goosew" "$source" --check --jobs 1
+    # The default pooled stacks make shaping 3 to 5 times slower in v2026.6-19.
     "$goosew" "$source" --target wasm-direct --wasm-bundled-host --wasm-memory64 \
-        --wasm-max-pages 65536 "$opt" -o "$out.wasm"
+        --wasm-fixed-regions --wasm-max-pages 65536 "$opt" -o "$out.wasm"
     "$wtime" "$out.wasm" --backend x64 --guard-pages -o "$out.elf"
 done

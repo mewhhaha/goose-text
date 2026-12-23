@@ -10,9 +10,9 @@
 * After changing `tools/generate_unicode.py`, run it on the pinned Unicode
   data and commit the generated files.
 * Keep upstream licenses and notices in [THIRD_PARTY.md](THIRD_PARTY.md).
-* **goosew v2026.6-16 to -18** with wtime-aot v0.18.39 corrupts standard input
-  past 4,096 bytes. `tests/test_unicode.py` catches it. Check that before
-  moving the pin.
+* **goosew v2026.6-16 to -18** with wtime-aot v0.18.39 corrupted standard input
+  past 4,096 bytes. `tests/test_unicode.py` catches that kind of fault, so run
+  it before moving either pin.
 
 This is a greenfield project: change internal APIs freely while no consumer
 depends on them.
