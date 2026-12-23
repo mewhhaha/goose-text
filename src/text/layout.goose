@@ -57,6 +57,8 @@ root struct Buffer {
     budget: i64 = 0,        // lookups left before a hostile font is stopped
     last_base: i64 = -1,
     base_until: i64 = 0,
+    present: Filter = Filter {},    // the glyphs, while known
+    known: bool = false,
 }
 
 // One lookup being applied.
@@ -342,12 +344,72 @@ fn lookahead(f: const sfnt::Face&, p: const Pass&, b: const Buffer&, end: i64, c
     return true;
 }
 
+// ---- filters
+
+// A small summary of a set of glyphs. It may claim glyphs that the set does
+// not have, and never misses one that it does.
+struct Filter { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+inline fn holds(s: const Filter&, g: i64) -> bool {
+    return s.a>>(g&63)&1 != 0 && s.b>>(g>>4&63)&1 != 0 && s.c>>(g>>9&63)&1 != 0;
+}
+inline fn crosses(x: const Filter&, y: const Filter&) -> bool { return x.a&y.a != 0 && x.b&y.b != 0 && x.c&y.c != 0; }
+inline fn admit(s: Filter&, g: i64) {
+    s.a |= 1 as u64<<(g&63); s.b |= 1 as u64<<(g>>4&63); s.c |= 1 as u64<<(g>>9&63);
+}
+fn bits(from: i64, to: i64) -> u64 {
+    var v: u64 = 0;
+    for i in min(64,to-from+1) { v |= 1 as u64<<(from+i&63); }
+    return v;
+}
+fn admit_all(s: Filter&, coverage: const u8[:]) {
+    let format = sfnt::u16_at(coverage,0);
+    if format == 1 { for i in sfnt::u16_at(coverage,2) { admit(s,sfnt::u16_at(coverage,4+2*i)); } }
+    if format != 2 { return; }
+    for i in sfnt::u16_at(coverage,2) {
+        let from = sfnt::u16_at(coverage,4+6*i); let to = sfnt::u16_at(coverage,6+6*i);
+        if to < from { continue; }
+        s.a |= bits(from,to); s.b |= bits(from>>4,to>>4); s.c |= bits(from>>9,to>>9);
+    }
+}
+
+// Append a filter for the glyphs each subtable of a lookup can start at.
+fn summarize(table: const u8[:], placing: bool, index: i64, out: Filter[>..]&) {
+    let none: i32[1] = [0];
+    var p = Pass {table:table,placing:placing,coords:none[..0]};
+    let look = lookup(p,index);
+    let kind = kind_of(p,look);
+    let far = sfnt::u16_at(look,0) == extension(p);
+    for i in sfnt::u16_at(look,4) {
+        var t = at16(look,6+2*i);
+        if far { t = sfnt::sub(t,sfnt::u32_at(t,4)); }
+        var at: i64 = 2;
+        if sfnt::u16_at(t,0) == 3 {
+            if kind == (if placing { 7 } else { 5 }) { at = 6; }
+            if kind == (if placing { 8 } else { 6 }) { at = 6+2*sfnt::u16_at(t,2); }
+        }
+        var s = Filter {};
+        if t.len > 0 { admit_all(s,at16(t,at)); }
+        out.push(s);
+    }
+}
+
 // ---- lookups
 
-// Apply lookup `index` across the whole buffer.
-fn apply(f: const sfnt::Face&, p: Pass&, b: Buffer&, index: i64) {
+// Apply lookup `index` across the whole buffer. `filters` has one for each of
+// its subtables, or none.
+fn apply(f: const sfnt::Face&, p: Pass&, b: Buffer&, index: i64, filters: const Filter[:]) {
     let look = lookup(p,index);
     if look.len == 0 || b.len == 0 { return; }
+    var all = Filter {};
+    for s in filters { all.a |= s.a; all.b |= s.b; all.c |= s.c; }
+    if filters.len == 0 { all = Filter {a:~0,b:~0,c:~0}; }
+    if !b.known {
+        b.present = Filter {};
+        for g in b.glyphs[..b.len] { admit(b.present,g.id); }
+        b.known = true;
+    }
+    if !crosses(all,b.present) { return; }
     p.depth = 0;
     b.last_base = -1; b.base_until = 0;
     let kind = kind_of(p,look);
@@ -356,14 +418,15 @@ fn apply(f: const sfnt::Face&, p: Pass&, b: Buffer&, index: i64) {
         while i > 0 {
             i -= 1;
             b.at = i; b.done = i;
-            if b.glyphs[i].mask&p.mask != 0 && seen(f,p,b.glyphs[i]) { reverse_chain(f,p,b,look); }
+            if b.glyphs[i].mask&p.mask != 0 && holds(all,b.glyphs[i].id) && seen(f,p,b.glyphs[i]) { reverse_chain(f,p,b,look); }
         }
-        b.at = 0; b.done = 0;
+        b.at = 0; b.done = 0; b.known = false;
         return;
     }
     while b.at < b.len {
         let g .= b.glyphs[b.at];
-        if g.mask&p.mask == 0 || !seen(f,p,g) || !once(f,p,b,look) { next(b); }
+        if g.mask&p.mask == 0 || !holds(all,g.id) || !seen(f,p,g) || !once(f,p,b,look,filters) { next(b); }
+        else if !p.placing { b.known = false; }
     }
     rewind(b);
 }
@@ -385,12 +448,14 @@ fn kind_of(p: const Pass&, look: const u8[:]) -> i64 {
 }
 
 // Try each subtable at the current glyph until one applies.
-recursive fn once(f: const sfnt::Face&, p: Pass&, b: Buffer&, look: const u8[:]) -> bool {
+recursive fn once(f: const sfnt::Face&, p: Pass&, b: Buffer&, look: const u8[:], filters: const Filter[:]) -> bool {
     b.budget -= 1;
     if b.budget < 0 { return false; }
     let kind = kind_of(p,look);
     let far = sfnt::u16_at(look,0) == extension(p);
+    let id = b.glyphs[b.at].id as i64;
     for i in sfnt::u16_at(look,4) {
+        if i < filters.len && !holds(filters[i],id) { continue; }
         var t = at16(look,6+2*i);
         if far { t = sfnt::sub(t,sfnt::u32_at(t,4)); }
         if t.len == 0 { continue; }
@@ -453,9 +518,12 @@ recursive fn context(f: const sfnt::Face&, p: Pass&, b: Buffer&, t: const u8[:],
 // Match one contextual rule and run the lookups it names.
 recursive fn rule(f: const sfnt::Face&, p: Pass&, b: Buffer&, how: i64, left: const u8[:], middle: const u8[:], right: const u8[:],
                   r: const u8[:], back: i64, back_at: i64, n: i64, input_at: i64, ahead: i64, ahead_at: i64, records: i64, records_at: i64) -> bool {
+    // Most rules fail on the next glyph, so look at that before the rest.
+    if n > 1 { if after(f,p,b,b.at,false,how,middle,sfnt::u16_at(r,input_at)) < 0 { return false; } }
+    else if ahead > 0 && after(f,p,b,b.at,true,how,right,sfnt::u16_at(r,ahead_at)) < 0 { return false; }
+    if !backtrack(f,p,b,back,how,left,r,back_at) { return false; }
     var m = Match {};
-    if !input(f,p,b,n,how,middle,r,input_at,m) || !lookahead(f,p,b,m.end,ahead,how,right,r,ahead_at) ||
-       !backtrack(f,p,b,back,how,left,r,back_at) { return false; }
+    if !input(f,p,b,n,how,middle,r,input_at,m) || !lookahead(f,p,b,m.end,ahead,how,right,r,ahead_at) { return false; }
     // Count positions over output then input from here on.
     let shift = b.done-b.at;
     var end = m.end+shift;
@@ -472,7 +540,7 @@ recursive fn rule(f: const sfnt::Face&, p: Pass&, b: Buffer&, how: i64, left: co
         let flags = p.flags;
         p.depth += 1;
         let look = lookup(p,sfnt::u16_at(r,records_at+4*k+2));
-        let applied = look.len > 0 && b.at < b.len && once(f,p,b,look);
+        let applied = look.len > 0 && b.at < b.len && once(f,p,b,look,[]);
         p.depth -= 1;
         p.flags = flags;
         if !applied { continue; }
@@ -545,6 +613,7 @@ fn replace(f: const sfnt::Face&, p: const Pass&, b: Buffer&, t: const u8[:], kin
         let r = at16(set,2+2*i);
         let count = sfnt::u16_at(r,2);
         if count == 1 { substitute(f,g,sfnt::u16_at(r,0),0); next(b); return true; }
+        if after(f,p,b,b.at,false,BY_ID,r,sfnt::u16_at(r,4)) < 0 { continue; }
         var m = Match {};
         if input(f,p,b,count,BY_ID,r,r,4,m) { ligate(f,b,m,sfnt::u16_at(r,0)); return true; }
     }
