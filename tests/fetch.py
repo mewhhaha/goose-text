@@ -7,7 +7,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT/"build/data"
-POOL = "https://deb.debian.org/debian/pool/main/"
+POOL = "https://snapshot.debian.org/archive/debian/20261220T000000Z/pool/main/"
 DEBS = {
     "unicode": ("u/unicode-data/unicode-data_17.0.0-2_all.deb",
         "6286fdf4e6d4bf1f46a2865f54df44feda9395ab66f50b12cc384d921a9af865"),

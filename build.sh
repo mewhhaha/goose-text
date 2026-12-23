@@ -39,7 +39,7 @@ if [[ -z "$wtime" ]]; then
     wtime="build/tools/$sha/wtime-aot"
 fi
 
-if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose; fi
+if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose src/example.goose; fi
 for source in "$@"; do
     out="build/$(basename "$source" .goose)$opt"
     "$goosew" "$source" --target wasm-direct --wasm-bundled-host --wasm-memory64 \

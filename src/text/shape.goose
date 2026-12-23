@@ -69,7 +69,7 @@ root struct Plan {
 
 fn runs_right_to_left(script: i64) -> bool {
     let tag = ucd::script_tag(script);
-    for t in ["Adlm","Arab","Armi","Avst","Chrs","Cprt","Elym","Garay","Hatr","Hebr","Khar","Lydi","Mand","Mani","Mend",
+    for t in ["Adlm","Arab","Armi","Avst","Chrs","Cprt","Elym","Gara","Hatr","Hebr","Khar","Lydi","Mand","Mani","Mend",
               "Merc","Mero","Narb","Nbat","Nkoo","Orkh","Ougr","Palm","Phli","Phlp","Phnx","Prti","Rohg","Samr","Sarb",
               "Sidt","Sogd","Sogo","Syrc","Thaa","Yezi"] { if t == tag { return true; } }
     return false;
