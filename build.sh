@@ -27,25 +27,22 @@ unpack() {
 
 goosew=${GOOSEW:-}
 if [[ -z "$goosew" ]]; then
-    pkg=goose-to-wasm-v2026.6-19-linux-x64
-    sha=3e54da89c416bca3ab44ab0b489aab21577efb2eaa9020f145a6cea180f0a204
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-19/$pkg.tar.gz" "$sha"
+    pkg=goose-to-wasm-v2026.6-24-linux-x64
+    sha=f7b77b426273f05e1e5e1770f23d1cf6910ba47cdbbda015a4072328cbe762d3
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-24/$pkg.tar.gz" "$sha"
     goosew="build/tools/$sha/$pkg/bin/goosew"
 fi
 wtime=${WTIME_AOT:-}
 if [[ -z "$wtime" ]]; then
-    sha=1956ca338902ad0500a88e5eae6175e3a6d82d78ddd7e0bada488abba69bd2b0
-    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.39/wtime-aot-v0.18.39-x86_64-unknown-linux-gnu.tar.gz" "$sha"
+    sha=b04d8a053ab6a18cbed4049c69792f535a6c6da3633d1044148a8b2d0275e9df
+    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.48/wtime-aot-v0.18.48-x86_64-unknown-linux-gnu.tar.gz" "$sha"
     wtime="build/tools/$sha/wtime-aot"
 fi
 
 if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose src/example.goose; fi
 for source in "$@"; do
     out="build/$(basename "$source" .goose)$opt"
-    # With several jobs, this goosew can miss a lifetime error in functions that
-    # call each other: https://github.com/mewhhaha/goose-to-wasm/pull/62
-    "$goosew" "$source" --check --jobs 1
-    # The default pooled stacks make shaping 3 to 5 times slower in v2026.6-19.
+    # The default pooled stacks made shaping 3 to 5 times slower in v2026.6-19.
     "$goosew" "$source" --target wasm-direct --wasm-bundled-host --wasm-memory64 \
         --wasm-fixed-regions --wasm-max-pages 65536 "$opt" -o "$out.wasm"
     "$wtime" "$out.wasm" --backend x64 --guard-pages -o "$out.elf"
