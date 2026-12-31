@@ -38,6 +38,7 @@ struct Face {
     map: const u8[:],           // the character map in use
     selectors: const u8[:],     // variation sequences, cmap format 14
     symbol: bool,               // the map is of private-use symbols
+    pages: i32[129],            // where in the map each 512 characters start
     cff2: bool,
     glyphs: i64,
     units: i64,                 // per em
@@ -80,7 +81,7 @@ fn open(data: const u8[:], index: i64) -> Face, bool {
         fvar:table(data,dir,"fvar"),avar:table(data,dir,"avar"),gvar:table(data,dir,"gvar"),
         hvar:table(data,dir,"HVAR"),mvar:table(data,dir,"MVAR"),
         gdef:table(data,dir,"GDEF"),gsub:table(data,dir,"GSUB"),gpos:table(data,dir,"GPOS"),kern:table(data,dir,"kern"),
-        map:map,selectors:choose_selectors(cmap),symbol:symbol,cff2:cff2.len > 0,
+        map:map,selectors:choose_selectors(cmap),symbol:symbol,pages:pages_of(map),cff2:cff2.len > 0,
         glyphs:u16_at(maxp,4),units:0,long_metrics:0,
     };
     f.units = u16_at(f.head,18);
@@ -110,6 +111,34 @@ fn choose_map(cmap: const u8[:]) -> const u8[:], bool {
     return sub(cmap,best), rank == 10;
 }
 
+// How many ranges a character map has, for the formats that need a search.
+fn range_count(m: const u8[:]) -> i64 {
+    let format = u16_at(m,0);
+    if format == 4 { return min(u16_at(m,6)/2,(m.len-16)/8); }
+    return if format == 12 || format == 13 { min(u32_at(m,12),(m.len-16)/12) } else { 0 };
+}
+
+// The first range that does not end before each multiple of 512, so that a
+// lookup has only a few to search.
+fn pages_of(m: const u8[:]) -> i32[129] {
+    var pages: i32[129] = [0;129];
+    let n = range_count(m);
+    let short = u16_at(m,0) == 4;
+    var i: i64 = 0;
+    for &p,k in pages {
+        // Gallop from the page before.
+        var step: i64 = 1;
+        while i+step <= n && range_end(m,short,i+step-1) < k<<9 { i += step; step *= 2; }
+        while step > 0 {
+            if i+step <= n && range_end(m,short,i+step-1) < k<<9 { i += step; }
+            step >>= 1;
+        }
+        p = i as! i32;
+    }
+    return pages;
+}
+inline fn range_end(m: const u8[:], short: bool, i: i64) -> i64 { return if short { u16_at(m,14+2*i) } else { u32_at(m,20+12*i) }; }
+
 fn choose_selectors(cmap: const u8[:]) -> const u8[:] {
     for i in u16_at(cmap,2) {
         let e = 4+8*i;
@@ -121,18 +150,20 @@ fn choose_selectors(cmap: const u8[:]) -> const u8[:] {
 
 // The glyph of a character, or 0 when the font has none.
 fn glyph(f: const Face&, cp: i64) -> i64 {
-    let g = mapped(f.map,cp);
-    if g == 0 && f.symbol && cp <= 0xFF { return mapped(f.map,0xF000+cp); }
+    let g = mapped(f,cp);
+    if g == 0 && f.symbol && cp <= 0xFF { return mapped(f,0xF000+cp); }
     return if g < f.glyphs { g } else { 0 };
 }
 
-fn mapped(m: const u8[:], cp: i64) -> i64 {
+fn mapped(f: const Face&, cp: i64) -> i64 {
+    if cp < 0 { return 0; }
+    let m = f.map;
     let format = u16_at(m,0);
     if format == 4 {
         if cp > 0xFFFF { return 0; }
         let n = u16_at(m,6)/2;
-        var lo: i64 = 0;
-        var hi = n;
+        var lo: i64 = f.pages[cp>>9];
+        var hi: i64 = f.pages[(cp>>9)+1];
         while lo < hi {
             let mid = (lo+hi)>>1;
             if u16_at(m,14+2*mid) < cp { lo = mid+1; } else { hi = mid; }
@@ -148,17 +179,16 @@ fn mapped(m: const u8[:], cp: i64) -> i64 {
         return if g == 0 { 0 } else { (g+delta)&0xFFFF };
     }
     if format == 12 || format == 13 {
-        var lo: i64 = 0;
-        var hi = min(u32_at(m,12),(m.len-16)/12);
+        var lo: i64 = f.pages[min(cp>>9,128)];
+        var hi: i64 = if cp < 0x10000 { f.pages[(cp>>9)+1] } else { range_count(m) };
         while lo < hi {
             let mid = (lo+hi)>>1;
-            let e = 16+12*mid;
-            let first = u32_at(m,e);
-            if cp < first { hi = mid; }
-            else if cp > u32_at(m,e+4) { lo = mid+1; }
-            else { return u32_at(m,e+8)+(if format == 12 { cp-first } else { 0 }); }
+            if u32_at(m,20+12*mid) < cp { lo = mid+1; } else { hi = mid; }
         }
-        return 0;
+        let e = 16+12*lo;
+        if e+12 > m.len || lo >= u32_at(m,12) { return 0; }
+        let first = u32_at(m,e);
+        return if cp < first { 0 } else { u32_at(m,e+8)+(if format == 12 { cp-first } else { 0 }) };
     }
     if format == 0 { return if cp < 256 { u8_at(m,6+cp) } else { 0 }; }
     if format == 6 {

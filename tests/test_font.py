@@ -174,6 +174,7 @@ SHAPED = [
     (("noto", "NotoNastaliqUrdu-Regular.ttf", 0, {}), "Arab", []),
     (("noto", "NotoSans-Regular.ttf", 0, {}), "Latn Cyrl Grek", []),
     (("ezra", "SILEOT.ttf", 0, {}), "Hebr", []),
+    (("freefont", "FreeMono.ttf", 0, {}), "Latn Cyrl Grek Hebr Arab Armn Geor Ethi Zyyy", ["dlig"]),
     (("noto", "NotoSansSymbols-Regular.ttf", 0, {}), "Latn Zyyy", []),      # no GPOS
     (("noto", "NotoSansHebrew-Regular.ttf", 0, {}), "Hebr", []),
     (("garuda", "Garuda.otf", 0, {}), "Thai Latn", []),
@@ -219,8 +220,12 @@ def shaping(spec, scripts, features):
         texts += [(t, x) for x in features for t in lines+list(scatter(TEXTS[script], script+x, 100))]
         languages = {"Latn": ["", "TRK ", "ROM "], "Arab": ["", "URD "], "Cyrl": ["", "SRB "]}.get(script, [""])
         requests, wanted = [], []
-        for t, x in texts:
-            language = languages[len(requests) % len(languages)]
+        # Neighbors with the same settings share a plan, and so what it has
+        # learned. The first few of each kind get a new one.
+        runs = [(i % len(languages) if i > 20 else 0, x, i, t) for i, (t, x) in enumerate(texts)]
+        runs = [(languages[k], x, t) for k, x, _, t in runs[:20]+sorted(runs[20:])]
+        texts = [(t, x) for _, x, t in runs]
+        for language, x, t in runs:
             values, options = [], {}
             if x:
                 key, _, value = x.lstrip("-").partition("=")
@@ -248,13 +253,48 @@ def shaping(spec, scripts, features):
         checks.equal(f"shaping {script}, {f.title}", cases)
 
 
+PERF = fetch.harfbuzz()/"perf"
+READ = [        # HarfBuzz's own benchmark texts, for what no short line has
+    (("inter", "InterVariable.ttf", 0, {"wght": 700}), "en-words"),
+    (("inter", "InterVariable.ttf", 0, {}), "en-thelittleprince"),
+    (("harfbuzz", "Roboto-Regular.ttf", 0, {}), "react-dom"),
+    (("harfbuzz", "Amiri-Regular.ttf", 0, {}), "fa-thelittleprince"),
+    (("harfbuzz", "NotoNastaliqUrdu-Regular.ttf", 0, {}), "fa-words"),
+    (("harfbuzz", "Gulzar-Regular.ttf", 0, {}), "fa-thelittleprince"),
+    (("harfbuzz", "Gulzar-Regular.ttf", 0, {}), "fa-words"),
+    (("cjk", "NotoSansCJK-Regular.ttc", 0, {}), "ja-runs"),
+]
+
+
+def reading(spec, name):
+    package, file, index, design = spec
+    f = Font(package, file, index, **design)
+    numbers = scripts_by_name()
+    lines = list(dict.fromkeys((PERF/f"texts/{name}.txt").read_text(encoding="utf-8").split("\n")))
+    if len(lines) > 1500:
+        lines = random.Random(name).sample(lines, 1500)
+    requests, wanted = [], []
+    for t in lines:
+        buffer = hb.Buffer()
+        buffer.add_codepoints([ord(c) for c in t])
+        buffer.guess_segment_properties()
+        script = buffer.script or "Zzzz"
+        requests.append((6, numbers[script], [int(buffer.direction == "rtl"), 0, 0, *map(ord, t)]))
+        hb.shape(f.font, buffer)
+        wanted.append([(i.codepoint, i.cluster, p.x_advance, p.x_offset, p.y_offset)
+                       for i, p in zip(buffer.glyph_infos or [], buffer.glyph_positions or [])])
+    cases = [(ascii(t), want, [tuple(map(signed, reply[i:i+5])) for i in range(0, len(reply), 5)])
+             for t, want, reply in zip(lines, wanted, f.ask(requests))]
+    checks.equal(f"reading {name}, {f.title}", cases)
+
+
 def pinned():
     for package, name, design in FONTS:
         yield lambda p=package, n=name, d=design: Font(p, n, **d)
     yield cjk
 
 
-parts = [lambda s=s: shaping(*s) for s in SHAPED]
+parts = [lambda s=s: reading(*s) for s in READ]+[lambda s=s: shaping(*s) for s in SHAPED]
 for make in pinned():
     parts += [lambda m=make: (characters(m), metrics(m)), lambda m=make: outlines(m)]
 parallel(checks, *parts)

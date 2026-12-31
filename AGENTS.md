@@ -7,6 +7,8 @@
 * HarfBuzz and the Unicode test files decide what is correct. When a
   difference stays, write it in [SPEC.md](SPEC.md). Do not drop the case.
 * Run the three test programs at `-O0` and `-O2` before pushing.
+* Run `tests/bench.py` before and after a change to shaping or outlines. What a
+  plan remembers must be about glyphs, never whole words or runs.
 * After changing `tools/generate_unicode.py`, run it on the pinned Unicode
   data and commit the generated files.
 * Keep upstream licenses and notices in [THIRD_PARTY.md](THIRD_PARTY.md).

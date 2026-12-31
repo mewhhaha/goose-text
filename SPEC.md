@@ -19,7 +19,8 @@ A `sfnt::Face` borrows the font file's bytes. Every read is bounds-checked and
 yields zero outside the table, so a damaged font gives wrong glyphs rather
 than a trap. Work is limited too: component depth, charstring steps, the
 lookups and rules a run may try, and its glyphs, to 64 for each character or
-16,384 if that is more.
+16,384 if that is more. What a plan learns of a font is limited to about a
+million entries of each kind, after which it starts over with the next run.
 
 | Area | Supported |
 |---|---|
@@ -58,9 +59,6 @@ by glyph extents for fonts without GPOS.
 * Joining Arabic through presentation forms, for fonts such as GNU Unifont
   that have no Arabic in GSUB.
 * AAT tables (`morx`, `kerx`) and `kern` cross-stream or state-table formats.
-
-**Known difference:** some repeated accents in FreeMono land 44 to 76 units
-lower than in HarfBuzz. The cause is not known.
 
 ## Finding fonts
 

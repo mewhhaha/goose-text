@@ -7,6 +7,7 @@ import std;
 import math;
 import text.sfnt;
 import text.vary;
+import text.outline;
 
 const MOVE: i64 = 0;
 const LINE: i64 = 1;
@@ -164,59 +165,82 @@ const STANDARD: u8[91] = [
 
 // ---- charstrings
 
+// A set of glyphs with its own subroutines. Fonts of many characters have
+// several, and others one.
+struct Font { id: i64, good: bool, locals: Index, group: i64, matrix: f64[6], plain: bool }
+
 struct Pen {
-    stack: f64[513] = [0.0;513],
     n: i64 = 0,
     x: f64 = 0.0, y: f64 = 0.0,
     open: bool = false, x0: f64 = 0.0, y0: f64 = 0.0,
     matrix: f64[6], plain: bool,
     stems: i64 = 0,
     done: bool = false, accented: bool = false,
-    store: i64,             // the variation store, and the data of it in use
-    group: i64,
+    group: i64,             // of the variation store
     budget: i64 = 500000,
-    globals: Index, locals: Index, chars: Index, charset: i64,
+    locals: Index,
 }
 
-fn draw(f: const sfnt::Face&, g: i64, coords: const i32[:], out: Segment[>..]&) -> bool {
+fn read(f: const sfnt::Face&, w: outline::Work&) -> bool {
     let t = f.cff;
     if t.len < 5 { return false; }
     let head = sfnt::u8_at(t,2);
-    var top = Dict {};
-    var globals = Index {};
     if f.cff2 {
         let end = head+sfnt::u16_at(t,3);
         if end > t.len || head < 5 { return false; }
-        top = dict(t[head..end]);
-        globals = index(t,end,true);
+        w.top = dict(t[head..end]);
+        w.globals = index(t,end,true);
     } else {
         let names = index(t,head,false);
         let tops = index(t,names.end,false);
         let strings = index(t,tops.end,false);
-        globals = index(t,strings.end,false);
-        top = dict(entry(t,tops,0));
+        w.globals = index(t,strings.end,false);
+        w.top = dict(entry(t,tops,0));
     }
-    let chars = index(t,top.chars,f.cff2);
-    if g >= chars.count { return false; }
-    var font = top;
-    if top.fonts != 0 { font = dict(entry(t,index(t,top.fonts,f.cff2),font_of(t,top.select,g))); }
-    if font.private_at < 0 || font.private_size < 0 || font.private_size > t.len-font.private_at { return false; }
-    let own = dict(t[font.private_at..font.private_at+font.private_size]);
-    var p = Pen {
-        matrix:[1.0,0.0,0.0,1.0,0.0,0.0],plain:true,store:top.store,group:own.group,globals:globals,
-        locals:if own.subrs != 0 { index(t,font.private_at+own.subrs,f.cff2) } else { Index {} },
-        chars:chars,charset:top.charset,
-    };
-    if top.fonts != 0 && font.scaled {
-        p.matrix = if top.scaled { product(font.matrix,top.matrix) } else { font.matrix };
-        p.plain = false;
-    } else if top.scaled { p.matrix = top.matrix; p.plain = false; }
-    if !p.plain {
-        for &v in p.matrix { v *= f.units; if abs(v-floor(v+0.5)) < 1.0e-6 { v = floor(v+0.5); } }
-        p.plain = p.matrix == [1.0,0.0,0.0,1.0,0.0,0.0];
+    w.chars = index(t,w.top.chars,f.cff2);
+    w.fonts.clear();
+    return true;
+}
+
+fn font(f: const sfnt::Face&, w: const outline::Work&, id: i64) -> Font {
+    let t = f.cff;
+    let top .= w.top;
+    var o = Font {id:id,good:false,locals:Index {},group:0,matrix:[1.0,0.0,0.0,1.0,0.0,0.0],plain:true};
+    var d = top;
+    if top.fonts != 0 { d = dict(entry(t,index(t,top.fonts,f.cff2),id)); }
+    if d.private_at < 0 || d.private_size < 0 || d.private_size > t.len-d.private_at { return o; }
+    let own = dict(t[d.private_at..d.private_at+d.private_size]);
+    o.good = true;
+    o.group = own.group;
+    if own.subrs != 0 { o.locals = index(t,d.private_at+own.subrs,f.cff2); }
+    if top.fonts != 0 && d.scaled {
+        o.matrix = if top.scaled { product(d.matrix,top.matrix) } else { d.matrix };
+        o.plain = false;
+    } else if top.scaled { o.matrix = top.matrix; o.plain = false; }
+    if !o.plain {
+        for &v in o.matrix { v *= f.units; if abs(v-floor(v+0.5)) < 1.0e-6 { v = floor(v+0.5); } }
+        o.plain = o.matrix == [1.0,0.0,0.0,1.0,0.0,0.0];
     }
+    return o;
+}
+
+fn draw(f: const sfnt::Face&, g: i64, coords: const i32[:], w: outline::Work&, out: Segment[>..]&) -> bool {
+    if w.top.chars == 0 && !read(f,w) { return false; }
+    if g >= w.chars.count { return false; }
+    let id = if w.top.fonts != 0 { font_of(f.cff,w.top.select,g) } else { 0 };
+    var k: i64 = 0;
+    while k < w.fonts.len && w.fonts[k].id != id { k += 1; }
+    if k == w.fonts.len {
+        if k == 64 { k = 0; w.fonts.clear(); }
+        w.fonts.push(font(f,w,id));
+    }
+    let o .= w.fonts[k];
+    if !o.good { return false; }
+    var p = Pen {matrix:o.matrix,plain:o.plain,group:o.group,locals:o.locals};
+    w.group = -1;
+    if w.stack.len == 0 { w.stack.resize(513,0.0); }
     let from = out.len;
-    if !run(f,entry(t,chars,g),coords,p,0,out) { out.resize(from,Segment {kind:MOVE}); return false; }
+    if !run(f,entry(f.cff,w.chars,g),coords,p,w,0,out) { out.resize(from,Segment {kind:MOVE}); return false; }
     close(p,out);
     return true;
 }
@@ -226,13 +250,13 @@ fn product(a: f64[6], b: f64[6]) -> f64[6] {
             a[4]*b[0]+a[5]*b[2]+b[4],a[4]*b[1]+a[5]*b[3]+b[5]];
 }
 
-fn placed(p: const Pen&, x: f64, y: f64) -> f64, f64 {
+inline fn placed(p: const Pen&, x: f64, y: f64) -> f64, f64 {
     if p.plain { return x, y; }
     let m = p.matrix;
     return m[0]*x+m[2]*y+m[4], m[1]*x+m[3]*y+m[5];
 }
 
-fn close(p: Pen&, out: Segment[>..]&) {
+inline fn close(p: Pen&, out: Segment[>..]&) {
     if !p.open { return; }
     let x,y = placed(p,p.x0,p.y0);
     out.push(Segment {kind:CLOSE,x:x,y:y});
@@ -244,33 +268,33 @@ fn move(p: Pen&, dx: f64, dy: f64, out: Segment[>..]&) {
     p.x0 = p.x; p.y0 = p.y;
 }
 fn begin(p: Pen&, out: Segment[>..]&) {
-    if p.open { return; }
     let x,y = placed(p,p.x,p.y);
     out.push(Segment {kind:MOVE,x:x,y:y});
     p.x0 = p.x; p.y0 = p.y;
     p.open = true;
 }
 fn line(p: Pen&, dx: f64, dy: f64, out: Segment[>..]&) {
-    begin(p,out);
+    if !p.open { begin(p,out); }
     p.x += dx; p.y += dy;
     let x,y = placed(p,p.x,p.y);
     out.push(Segment {kind:LINE,x:x,y:y});
 }
 fn curve(p: Pen&, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, out: Segment[>..]&) {
-    begin(p,out);
-    let x1,y1 = placed(p,p.x+ax,p.y+ay);
-    let x2,y2 = placed(p,p.x+ax+bx,p.y+ay+by);
-    p.x += ax+bx+cx; p.y += ay+by+cy;
+    if !p.open { begin(p,out); }
+    let x1 = p.x+ax; let y1 = p.y+ay;
+    let x2 = x1+bx; let y2 = y1+by;
+    p.x = x2+cx; p.y = y2+cy;
+    if p.plain { out.push(Segment {kind:CUBIC,x1:x1,y1:y1,x2:x2,y2:y2,x:p.x,y:p.y}); return; }
+    let ux,uy = placed(p,x1,y1);
+    let vx,vy = placed(p,x2,y2);
     let x,y = placed(p,p.x,p.y);
-    out.push(Segment {kind:CUBIC,x1:x1,y1:y1,x2:x2,y2:y2,x:x,y:y});
+    out.push(Segment {kind:CUBIC,x1:ux,y1:uy,x2:vx,y2:vy,x:x,y:y});
 }
 
-recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], p: Pen&, depth: i64, out: Segment[>..]&) -> bool {
+recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], p: Pen&, w: outline::Work&, depth: i64, out: Segment[>..]&) -> bool {
     if depth > 10 { return false; }
     var i: i64 = 0;
-    while i < code.len && !p.done {
-        p.budget -= 1;
-        if p.budget < 0 { return false; }
+    while i < code.len {
         let op = code[i] as i64;
         i += 1;
         if op >= 32 || op == 28 {
@@ -281,17 +305,20 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
             else if op < 255 { v = -(op-251)*256-sfnt::u8_at(code,i)-108; i += 1; }
             else { v = sfnt::i32_at(code,i)/65536.0; i += 4; }
             if p.n >= 513 { return false; }
-            p.stack[p.n] = v;
+            w.stack[p.n] = v;
             p.n += 1;
             continue;
         }
+        p.budget -= 1+p.n;
+        if p.budget < 0 { return false; }
         if op == 10 || op == 29 {
             if p.n == 0 { return false; }
             p.n -= 1;
-            let from = if op == 10 { p.locals } else { p.globals };
+            let from = if op == 10 { p.locals } else { w.globals };
             let bias: i64 = if from.count < 1240 { 107 } else if from.count < 33900 { 1131 } else { 32768 };
-            let id = sfnt::whole(p.stack[p.n])+bias;
-            if id < 0 || id >= from.count || !run(f,entry(f.cff,from,id),coords,p,depth+1,out) { return false; }
+            let id = sfnt::whole(w.stack[p.n])+bias;
+            if id < 0 || id >= from.count || !run(f,entry(f.cff,from,id),coords,p,w,depth+1,out) { return false; }
+            if p.done { return true; }
             continue;
         }
         if op == 11 { return true; }
@@ -300,9 +327,9 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
                 // An accent over a base glyph, both named by character code.
                 p.accented = true;
                 let k = p.n-4;
-                let dx = p.stack[k]; let dy = p.stack[k+1];
-                let base = standard_glyph(f.cff,p.charset,sfnt::whole(p.stack[k+2]),p.chars.count);
-                let accent = standard_glyph(f.cff,p.charset,sfnt::whole(p.stack[k+3]),p.chars.count);
+                let dx = w.stack[k]; let dy = w.stack[k+1];
+                let base = standard_glyph(f.cff,w.top.charset,sfnt::whole(w.stack[k+2]),w.chars.count);
+                let accent = standard_glyph(f.cff,w.top.charset,sfnt::whole(w.stack[k+3]),w.chars.count);
                 if base < 0 || accent < 0 { return false; }
                 for part in 2 {
                     close(p,out);
@@ -310,31 +337,30 @@ recursive fn run(f: const sfnt::Face&, code: const u8[:], coords: const i32[:], 
                     p.x = if part == 0 { 0.0 } else { dx };
                     p.y = if part == 0 { 0.0 } else { dy };
                     let g = if part == 0 { base } else { accent };
-                    if !run(f,entry(f.cff,p.chars,g),coords,p,depth+1,out) { return false; }
+                    if !run(f,entry(f.cff,w.chars,g),coords,p,w,depth+1,out) { return false; }
                 }
             }
             p.done = true;
             return true;
         }
-        if op == 16 && f.cff2 { if !blend(f,coords,p) { return false; } continue; }
-        if op == 15 && f.cff2 { if p.n > 0 { p.group = sfnt::whole(p.stack[p.n-1]); } p.n = 0; continue; }
+        if op == 16 && f.cff2 { if !blend(f,coords,p,w) { return false; } continue; }
+        if op == 15 && f.cff2 { if p.n > 0 { p.group = sfnt::whole(w.stack[p.n-1]); } p.n = 0; continue; }
         if op == 12 {
             let sub = sfnt::u8_at(code,i);
             i += 1;
-            if !flex(p,sub,out) { return false; }
+            if !flex(p,w.stack,sub,out) { return false; }
             continue;
         }
         if op == 19 || op == 20 { p.stems += p.n/2; p.n = 0; i += (p.stems+7)/8; continue; }
         if op == 1 || op == 3 || op == 18 || op == 23 { p.stems += p.n/2; p.n = 0; continue; }
-        if !paint(p,op,out) { return false; }
+        if !paint(p,w.stack,op,out) { return false; }
         p.n = 0;
     }
     return true;
 }
 
-fn paint(p: Pen&, op: i64, out: Segment[>..]&) -> bool {
+fn paint(p: Pen&, s: const f64[:], op: i64, out: Segment[>..]&) -> bool {
     let n = p.n;
-    let s .= p.stack;
     var i: i64 = 0;
     if op == 21 { if n < 2 { return false; } move(p,s[n-2],s[n-1],out); }
     else if op == 22 { if n < 1 { return false; } move(p,s[n-1],0.0,out); }
@@ -377,9 +403,8 @@ fn paint(p: Pen&, op: i64, out: Segment[>..]&) -> bool {
 }
 
 // The flex operators, and the arithmetic ones that old fonts may use.
-fn flex(p: Pen&, op: i64, out: Segment[>..]&) -> bool {
+fn flex(p: Pen&, s: const f64[:], op: i64, out: Segment[>..]&) -> bool {
     let n = p.n;
-    let s .= p.stack;
     if op == 34 && n >= 7 {
         curve(p,s[0],0.0,s[1],s[2],s[3],0.0,out);
         curve(p,s[4],0.0,s[5],-s[2],s[6],0.0,out);
@@ -401,22 +426,26 @@ fn flex(p: Pen&, op: i64, out: Segment[>..]&) -> bool {
 }
 
 // CFF2's blend: n defaults, then the deltas of each for every region.
-fn blend(f: const sfnt::Face&, coords: const i32[:], p: Pen&) -> bool {
+fn blend(f: const sfnt::Face&, coords: const i32[:], p: Pen&, w: outline::Work&) -> bool {
     if p.n < 1 { return false; }
     p.n -= 1;
-    let count = sfnt::whole(p.stack[p.n]);
-    let store = sfnt::sub(f.cff,p.store+2);
-    if p.store == 0 || p.group < 0 || p.group >= sfnt::u16_at(store,6) { return false; }
+    let count = sfnt::whole(w.stack[p.n]);
+    let store = sfnt::sub(f.cff,w.top.store+2);
+    if w.top.store == 0 || p.group < 0 || p.group >= sfnt::u16_at(store,6) { return false; }
     let data = sfnt::sub(store,sfnt::u32_at(store,8+4*p.group));
-    let regions = sfnt::sub(store,sfnt::u32_at(store,2));
     let k = sfnt::u16_at(data,4);
     let base = p.n-count*(k+1);
     if count < 0 || base < 0 { return false; }
     if coords.len > 0 {
-        for r in k {
-            let part = vary::region(regions,sfnt::u16_at(data,6+2*r),coords);
+        if w.group != p.group {
+            w.group = p.group;
+            w.parts.clear();
+            let regions = sfnt::sub(store,sfnt::u32_at(store,2));
+            for r in k { w.parts.push(vary::region(regions,sfnt::u16_at(data,6+2*r),coords)); }
+        }
+        for part,r in w.parts {
             if part == 0.0 { continue; }
-            for i in count { p.stack[base+i] += p.stack[base+count+i*k+r]*part; }
+            for i in count { w.stack[base+i] += w.stack[base+count+i*k+r]*part; }
         }
     }
     p.n = base+count;

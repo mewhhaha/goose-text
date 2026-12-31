@@ -39,7 +39,7 @@ if [[ -z "$wtime" ]]; then
     wtime="build/tools/$sha/wtime-aot"
 fi
 
-if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose src/example.goose; fi
+if [[ $# == 0 ]]; then set -- src/unicode_probe.goose src/font_probe.goose src/bench.goose src/example.goose; fi
 for source in "$@"; do
     out="build/$(basename "$source" .goose)$opt"
     # The default pooled stacks made shaping 3 to 5 times slower in v2026.6-19.

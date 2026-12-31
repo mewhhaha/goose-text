@@ -17,6 +17,8 @@ DEBS = {
         "b86ec13576ccf766f7066e783cf06ebd7af955d22276ccceac41b7ffefdcf8eb"),
     "cantarell": ("f/fonts-cantarell/fonts-cantarell_0.311-3_all.deb",
         "5a36233eeee8aa2ebfb61baf615d805b89c120f40e2fbf350e9c8ae14d8367fc"),
+    "freefont": ("f/fonts-freefont/fonts-freefont-ttf_20211204+svn4273-6_all.deb",
+        "0f29201f446bfef05e3b69fb92b14230569117d1aa9e7fd578790e47c80e15be"),
     "garamond": ("f/fonts-ebgaramond/fonts-ebgaramond_0.016+git20230418-2_all.deb",
         "6d2f5abe9b397ddd0009dd007389fd335bd5254d6361d5eeb435f5b8e653d34f"),
     "amiri": ("f/fonts-hosny-amiri/fonts-hosny-amiri_1.003-8_all.deb",
@@ -33,11 +35,12 @@ DEBS = {
         "f5dc28a754e17327d99f0a612134d92c8dd6187314ae967cb77f25df60860139"),
 }
 
+HARFBUZZ = ("https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz",
+    "968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df")
 
-def deb(name):
-    """The directory a pinned Debian package unpacks to."""
-    path, digest = DEBS[name]
-    url = POOL+path
+
+def unpacked(url, digest, command):
+    """The directory a pinned archive unpacks to."""
     target = DATA/digest
     if target.is_dir():
         return target
@@ -48,10 +51,21 @@ def deb(name):
             body = reply.read()
         if hashlib.sha256(body).hexdigest() != digest:
             raise SystemExit(f"{url} does not match its pinned digest")
-        (stage/"package.deb").write_bytes(body)
-        subprocess.run(["dpkg-deb", "-x", "package.deb", "tree"], cwd=stage, check=True)
+        (stage/"archive").write_bytes(body)
+        (stage/"tree").mkdir()
+        subprocess.run([*command, "archive"], cwd=stage, check=True)
         (stage/"tree").rename(target)
     return target
+
+
+def deb(name):
+    path, digest = DEBS[name]
+    return unpacked(POOL+path, digest, ["sh", "-c", 'dpkg-deb -x "$0" tree'])
+
+
+def harfbuzz():
+    """HarfBuzz's source, whose benchmark texts and fonts the tests share."""
+    return unpacked(*HARFBUZZ, ["tar", "-xJC", "tree", "--strip-components=1", "-f"])
 
 
 def unicode_data():
@@ -60,7 +74,8 @@ def unicode_data():
 
 def font(package, name):
     """A font file of a pinned package."""
-    found = sorted((deb(package)/"usr/share/fonts").rglob(name))
+    folder = harfbuzz()/"perf/fonts" if package == "harfbuzz" else deb(package)/"usr/share/fonts"
+    found = sorted(folder.rglob(name))
     if len(found) != 1:
         raise SystemExit(f"{package} has {len(found)} files named {name}")
     return found[0]
@@ -70,3 +85,4 @@ def fonts():
     """Download every package, before parallel parts of a test need them."""
     for name in DEBS:
         deb(name)
+    harfbuzz()

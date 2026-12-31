@@ -24,7 +24,7 @@ fn main() {
     // A run has one direction and script. Common characters join the script
     // before them, which is enough for a line like this one.
     let coords: i32[>..] = [];          // from vary::place for a variable font
-    var plan = shaper::Plan {};
+    var plan = otl::Plan {};
     var line = otl::Buffer {};
     var at: i64 = 0;
     while at < text.len {
