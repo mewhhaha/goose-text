@@ -27,15 +27,15 @@ unpack() {
 
 goosew=${GOOSEW:-}
 if [[ -z "$goosew" ]]; then
-    pkg=goose-to-wasm-v2026.6-35-linux-x64
-    sha=3031d5fd6b13976c18bf4c27ea1fca973a9f5c173fd15617305a548939081695
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-35/$pkg.tar.gz" "$sha"
+    pkg=goose-to-wasm-v2026.6-37-linux-x64
+    sha=20c57ea9def5ac68da7521bdf53628f5366e8768d2f73b4cd551da5e12e79f41
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-37/$pkg.tar.gz" "$sha"
     goosew="build/tools/$sha/$pkg/bin/goosew"
 fi
 wtime=${WTIME_AOT:-}
 if [[ -z "$wtime" ]]; then
-    sha=c3d6761af1bf893e35b3472561c90de052fa955bb7d544d31615cef5c7e2bdec
-    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.59/wtime-aot-v0.18.59-x86_64-unknown-linux-gnu.tar.gz" "$sha"
+    sha=c4983f7d27e3e46e32c82a49d00dee771cc86b3a91c55205e881f4ebd6b85ae9
+    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.61/wtime-aot-v0.18.61-x86_64-unknown-linux-gnu.tar.gz" "$sha"
     wtime="build/tools/$sha/wtime-aot"
 fi
 
