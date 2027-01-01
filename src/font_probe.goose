@@ -34,7 +34,9 @@ fn main() {
     var v: i64[>..] = [];
     var coords: i32[>..] = [];
     var path: cff::Segment[>..] = [];
-    var plan = shaper::Plan {};
+    var work = outline::Work {};
+    var plan = otl::Plan {};
+    var planned: i64[>..] = [];         // what the plan was made for
     var buffer = otl::Buffer {};
     var at = 8+((size+3)&~3);
     while at < data.len {
@@ -49,6 +51,7 @@ fn main() {
             for i in n/2 { settings.push(vary::Setting {tag:v[2*i],value:v[2*i+1]/65536.0}); }
             coords.clear();
             vary::place(face,settings,coords);
+            planned.clear();
             put(out,coords.len);
             for c in coords { put(out,c); }
         } else if op == 1 {
@@ -56,11 +59,11 @@ fn main() {
             for c in v { put(out,sfnt::glyph(face,c)); }
         } else if op == 2 {
             put(out,n);
-            for g in v { put(out,outline::advance(face,g,coords)); }
+            for g in v { put(out,outline::advance(face,g,coords,work)); }
         } else if op == 3 {
             path.clear();
             var ends: i64[>..] = [];
-            for g in v { if outline::draw(face,g,coords,path) { ends.push(path.len); } else { ends.push(-1); } }
+            for g in v { if outline::draw(face,g,coords,work,path) { ends.push(path.len); } else { ends.push(-1); } }
             put(out,n+7*path.len);
             for e in ends { put(out,e); }
             for s in path {
@@ -81,7 +84,13 @@ fn main() {
             var text: u32[>..] = [];
             var clusters: i32[>..] = [];
             for c,i in v[3+2*v[2]..] { text.push(c as! u32); clusters.push(i as! i32); }
-            shaper::prepare(face,coords,shaper::Options {script:arg,language:v[1],rtl:v[0] != 0},features,plan);
+            // Runs with the same settings share a plan, as they would in a program.
+            var same = planned.len == 4+2*v[2] && planned[0] == arg;
+            if same { for x,i in planned[1..] { same = same && x == v[i]; } }
+            if !same {
+                shaper::prepare(face,coords,shaper::Options {script:arg,language:v[1],rtl:v[0] != 0},features,plan);
+                planned.clear(); planned.push(arg); planned.append(v[..3+2*v[2]]);
+            }
             shaper::shape(face,coords,plan,text,clusters,buffer);
             put(out,5*buffer.len);
             for g in buffer.glyphs[..buffer.len] { for x in [g.id,g.cluster,g.advance,g.x,g.y] { put(out,x); } }

@@ -42,12 +42,27 @@ fn next16(text: const u16[:], at: i64) -> i64, i64 {
 
 // Append the characters of a text and where each starts, in code units.
 fn decode8(text: const u8[:], cps: u32[>..]&, starts: i32[>..]&) {
+    var n = cps.len;
+    var m = starts.len;
+    cps.resize(n+text.len,0); starts.resize(m+text.len,0);
     var at: i64 = 0;
     while at < text.len {
-        let cp, n = next8(text,at);
-        cps.push(cp as! u32); starts.push(at as! i32);
-        at += n;
+        let a = text[at] as i64;
+        starts[m] = at as! i32;
+        m += 1; n += 1;
+        if a < 0x80 { cps[n-1] = a as! u32; at += 1; continue; }
+        // Most others take two or three bytes, and only some need more checks.
+        if at+2 < text.len {
+            let b = text[at+1] as i64;
+            let c = text[at+2] as i64;
+            if a >= 0xC2 && a < 0xE0 && b>>6 == 2 { cps[n-1] = ((a&31)<<6 | b&63) as! u32; at += 2; continue; }
+            if a > 0xE0 && a < 0xF0 && a != 0xED && b>>6 == 2 && c>>6 == 2 { cps[n-1] = ((a&15)<<12 | (b&63)<<6 | c&63) as! u32; at += 3; continue; }
+        }
+        let cp, size = next8(text,at);
+        cps[n-1] = cp as! u32;
+        at += size;
     }
+    cps.resize(n,0); starts.resize(m,0);
 }
 fn decode16(text: const u16[:], cps: u32[>..]&, starts: i32[>..]&) {
     var at: i64 = 0;

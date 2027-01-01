@@ -3,7 +3,7 @@ namespace shaper;
 // Text shaping: characters of one script, direction and font to placed
 // glyphs. Results match HarfBuzz for the scripts listed in SPEC.md.
 //
-//   var plan = shaper::Plan {};
+//   var plan = otl::Plan {};
 //   shaper::prepare(face,coords,options,features,plan);     // once per font and script
 //   shaper::shape(face,coords,plan,text,clusters,buffer);   // for each run
 import std;
@@ -47,23 +47,16 @@ const HEBREW: i64 = 2;
 const HANGUL: i64 = 3;
 const THAI: i64 = 4;
 
-struct Step { lookup: i32, stage: i32, mask: i32, value: i32, zwnj: bool, zwj: bool, filter: i32 = 0, filters: i32 = 0 }
-
-root struct Plan {
-    options: Options = Options {script:ucd::SC_ZZZZ},
-    kind: i64 = DEFAULT,
-    substitutions: Step[>..] = [],
-    positions: Step[>..] = [],
-    filters: otl::Filter[>..] = [],
-    // Recent answers of the font: the key above bit 32, the value below.
-    glyphs: i64[256] = [-1;256],
-    advances: i64[512] = [-1;512],
-    found: i64 = 0,             // masks of the features the font has
-    has_mark: bool = false,     // GPOS places marks
-    use_gpos: bool = false,
-    use_kern: bool = false,
-    machine: bool = false,
-}
+// What a character asks of shaping besides its glyph.
+const MARKS: i64 = 1;           // sharing a cluster with the letter before
+const GROUP: i64 = 2;           // the same for emoji and flags
+const JAMO: i64 = 4;
+const AM: i64 = 8;              // splitting, as Thai and Lao SARA AM
+const SLASH: i64 = 16;          // of a fraction
+const FAINT: i64 = 32;          // drawing nothing
+const DIVIDE: i64 = 64;         // coming apart, as the font lacks it
+const LOOSEN: i64 = 128;        // coming apart before marks, or selecting a variant
+const COMPOSE: i64 = 256;       // joining the letter before it
 
 // ---- scripts
 
@@ -143,10 +136,9 @@ fn ask(list: Request[>..]&, stage: i64, tags: const u8[:], mask: i64, zwj: bool,
 }
 
 // Work out which lookups to run for a font, script, language and features.
-fn prepare(f: const sfnt::Face&, coords: const i32[:], options: Options, features: const Feature[:], plan: Plan&) {
-    plan.options = options;
-    plan.substitutions.clear(); plan.positions.clear(); plan.filters.clear();
-    plan.glyphs = [-1;256]; plan.advances = [-1;512];
+fn prepare(f: const sfnt::Face&, coords: const i32[:], options: Options, features: const Feature[:], plan: otl::Plan&) {
+    plan.script = options.script; plan.language = options.language; plan.rtl = options.rtl;
+    plan.steps.clear(); plan.parts.clear(); plan.tested = 0;
     plan.found = 0;
     let sub, exact, _ = language_system(f.gsub,options.script,options.language);
     let place, _, place_script = language_system(f.gpos,options.script,options.language);
@@ -182,8 +174,9 @@ fn prepare(f: const sfnt::Face&, coords: const i32[:], options: Options, feature
         for &r in list { if r.tag == want.tag { r.value = want.value; known = true; if want.value != 0 { r.mask = ALL; } } }
         if !known { list.push(Request {tag:want.tag,mask:ALL,stage:last,value:want.value}); }
     }
-    collect(f,f.gsub,sub,coords,list,plan,plan.substitutions,false);
-    collect(f,f.gpos,place,coords,list,plan,plan.positions,true);
+    collect(f.gsub,sub,coords,list,plan,false);
+    plan.substitutions = plan.steps.len;
+    collect(f.gpos,place,coords,list,plan,true);
 
     var kern = true;
     for want in features { if want.tag == sfnt::tag("kern") { kern = want.value != 0; } }
@@ -191,6 +184,8 @@ fn prepare(f: const sfnt::Face&, coords: const i32[:], options: Options, feature
     plan.use_gpos = f.gpos.len > 0 && (plan.kind != HEBREW || place_script == sfnt::tag("hebr"));
     plan.machine = f.kern.len > 0 && (!plan.use_gpos || !finds(f.gpos,place,"kern"));
     plan.use_kern = plan.machine && kern;
+    plan.blank = sfnt::glyph(f,0x20);
+    otl::forget(f,plan);
 }
 
 fn finds(t: const u8[:], system: const u8[:], tag: const u8[:]) -> bool {
@@ -201,11 +196,10 @@ fn finds(t: const u8[:], system: const u8[:], tag: const u8[:]) -> bool {
     return false;
 }
 
-fn collect(f: const sfnt::Face&, t: const u8[:], system: const u8[:], coords: const i32[:], list: const Request[:],
-           plan: Plan&, out: Step[>..]&, placing: bool) {
+fn collect(t: const u8[:], system: const u8[:], coords: const i32[:], list: const Request[:], plan: otl::Plan&, placing: bool) {
     let all = otl::at16(t,6);
     let changes = variation(t,coords);
-    var steps: Step[>..] = [];
+    var steps: otl::Step[>..] = [];
     let required = sfnt::u16_at(system,2);
     var required_stage: i64 = 0;
     if system.len > 0 && required != 0xFFFF {
@@ -222,33 +216,30 @@ fn collect(f: const sfnt::Face&, t: const u8[:], system: const u8[:], coords: co
             break;
         }
     }
+    // Only substitution pauses between stages.
+    if placing { for &s in steps { s.stage = 0; } }
     sort(steps) { a, b => a.stage < b.stage || (a.stage == b.stage && a.lookup < b.lookup) };
     // Features that share a lookup run it once, each on its own glyphs.
-    for s in steps {
-        if out.len > 0 {
-            let last .= out[out.len-1];
-            if last.stage == s.stage && last.lookup == s.lookup {
-                last.mask |= s.mask; last.zwnj = last.zwnj && s.zwnj; last.zwj = last.zwj && s.zwj;
-                last.value = max(last.value,s.value);
-                continue;
-            }
+    var i: i64 = 0;
+    while i < steps.len {
+        var s = steps[i];
+        i += 1;
+        while i < steps.len && steps[i].stage == s.stage && steps[i].lookup == s.lookup {
+            let o .= steps[i];
+            s.mask |= o.mask; s.zwnj = s.zwnj && o.zwnj; s.zwj = s.zwj && o.zwj; s.value = max(s.value,o.value);
+            i += 1;
         }
-        out.push(s);
-    }
-    for &s in out {
-        s.filter = plan.filters.len as! i32;
-        otl::summarize(t,placing,s.lookup,plan.filters);
-        s.filters = (plan.filters.len-s.filter) as! i32;
+        otl::enlist(plan,t,placing,s);
     }
 }
 
-fn gather(all: const u8[:], changes: const u8[:], index: i64, r: Request, steps: Step[>..]&) {
+fn gather(all: const u8[:], changes: const u8[:], index: i64, r: Request, steps: otl::Step[>..]&) {
     var feature = otl::at16(all,6+6*index);
     for i in sfnt::u16_at(changes,4) {
         if sfnt::u16_at(changes,6+6*i) == index { feature = sfnt::sub(changes,sfnt::u32_at(changes,8+6*i)); break; }
     }
     for i in sfnt::u16_at(feature,2) {
-        steps.push(Step {lookup:sfnt::u16_at(feature,4+2*i) as! i32,stage:r.stage as! i32,mask:r.mask as! i32,
+        steps.push(otl::Step {lookup:sfnt::u16_at(feature,4+2*i) as! i32,stage:r.stage as! i32,mask:r.mask as! i32,
                          value:r.value as! i32,zwnj:r.zwnj,zwj:r.zwj});
     }
 }
@@ -269,18 +260,6 @@ fn variation(t: const u8[:], coords: const i32[:]) -> const u8[:] {
         if holds { return sfnt::sub(v,sfnt::u32_at(v,12+8*i)); }
     }
     return t[..0];
-}
-
-fn glyph(f: const sfnt::Face&, plan: Plan&, cp: i64) -> i64 {
-    let known .= plan.glyphs[cp&255];
-    if known>>32 != cp { known = cp<<32 | sfnt::glyph(f,cp); }
-    return known&0xFFFFFFFF;
-}
-
-fn advance(f: const sfnt::Face&, coords: const i32[:], plan: Plan&, id: i64) -> i64 {
-    let known .= plan.advances[id&511];
-    if known>>32 != id { known = id<<32 | outline::advance(f,id,coords)&0xFFFFFFFF; }
-    return known as! i32;
 }
 
 // ---- characters
@@ -317,6 +296,56 @@ fn describe(g: otl::Glyph&, cp: i64) {
     g.traits = t as! i32;
 }
 
+// The place in plan.chars of what is known of a character.
+inline fn look(f: const sfnt::Face&, plan: otl::Plan&, cp: i64) -> i64 {
+    let i = cp&(plan.chars.len-1);
+    return if plan.chars[i].cp == cp { i } else { look_up(f,plan,cp) };
+}
+
+fn look_up(f: const sfnt::Face&, plan: otl::Plan&, cp: i64) -> i64 {
+    if plan.chars[cp&(plan.chars.len-1)].cp >= 0 {
+        plan.misses += 1;
+        if plan.misses > 2*plan.chars.len && plan.chars.len < 4096 {
+            let n = 4*plan.chars.len;
+            plan.chars.clear(); plan.chars.resize(n,otl::Char {});
+            plan.misses = 0;
+        }
+    }
+    let r = ucd::record(cp);
+    let gc = ucd::category_of(r);
+    let id = sfnt::glyph(f,cp);
+    let slot = otl::learn(f,plan,id);
+    var g = otl::Glyph {};
+    describe(g,cp);
+    var needs: i64 = 0;
+    if combines(g) {
+        needs = MARKS;
+        if plan.kind == HEBREW || ucd::flags_of(r)&ucd::COMPOSES != 0 { needs |= COMPOSE; }
+    }
+    if cp == 0x200D || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xFF9E && cp <= 0xFF9F) || (cp >= 0xE0020 && cp <= 0xE007F) ||
+        (cp >= 0x1F1E6 && cp <= 0x1F1FF) { needs |= GROUP; }
+    if id == 0 {
+        if divides(f,cp,true) || space_width(cp) != 0 || cp == 0x2011 { needs |= DIVIDE; }
+    }
+    if is_selector(cp) || divides(f,cp,false) { needs |= LOOSEN; }
+    if plan.kind == HANGUL && ((cp >= 0x1100 && cp <= 0x11FF) || (id == 0 && convert::is_syllable(cp))) { needs |= JAMO; }
+    if plan.kind == THAI && (cp == 0xE33 || cp == 0xEB3) { needs |= AM; }
+    if cp == 0x2044 { needs |= SLASH; }
+    if otl::trait(g,otl::IGNORABLE) { needs |= FAINT; }
+    var c = otl::Char {cp:cp as! i32,id:id as! i32,slot:slot as! i32,shown:cp as! i32,mask:ALL as! u32,
+                       traits:(g.traits | column_of(cp,ucd::joining_of(r))<<COLUMN) as! i32,
+                       needs:needs as! i32,order:g.order};
+    if plan.rtl {
+        let m = ucd::mirror(cp);
+        if m != cp && sfnt::glyph(f,m) != 0 { c.shown = m as! i32; } else { c.mask |= RTLM as! u32; }
+    }
+    if plan.classes { c.kind = plan.known[slot].kind; c.mark_class = plan.known[slot].mark_class; }
+    else { c.kind = (if gc == ucd::GC_MN && g.traits&otl::IGNORABLE == 0 { otl::MARK } else { otl::BASE }) as! u8; }
+    let i = cp&(plan.chars.len-1);
+    plan.chars[i] = c;
+    return i;
+}
+
 inline fn is_selector(cp: i64) -> bool { return (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF); }
 inline fn combines(g: const otl::Glyph&) -> bool { return g.traits&otl::COMBINING != 0; }
 
@@ -335,56 +364,74 @@ fn space_width(cp: i64) -> i64 {
     return 0;
 }
 
-// Output a character with its glyph in place of the current one, which
-// stays until skipped.
-fn emit(b: otl::Buffer&, cp: i64, id: i64) {
+// Make a glyph that of another character.
+fn become(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&, g: otl::Glyph&, cp: i64) {
+    let at = look(f,plan,cp);
+    let c .= plan.chars[at];
+    g.cp = c.cp; g.id = c.id; g.slot = c.slot; g.traits = c.traits; g.order = c.order; g.kind = c.kind; g.mark_class = c.mark_class;
+    b.needs |= c.needs;
+}
+
+// Output a character in place of the current one, which stays until skipped.
+fn emit(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&, cp: i64) {
     otl::reserve(b,1);
     var g = b.glyphs[b.at];
-    let mask = g.mask;
-    describe(g,cp);
-    g.id = id as! i32; g.mask = mask;
+    become(f,plan,b,g,cp);
     b.glyphs[b.done] = g;
     b.done += 1;
 }
-inline fn take(b: otl::Buffer&, id: i64) { b.glyphs[b.at].id = id as! i32; otl::next(b); }
+
+// Output the current character with another glyph.
+fn take(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&, id: i64) {
+    let slot = otl::learn(f,plan,id);
+    let g .= b.glyphs[b.at];
+    g.id = id as! i32; g.slot = slot as! i32;
+    if plan.classes { g.kind = plan.known[slot].kind; g.mark_class = plan.known[slot].mark_class; }
+    otl::next(b);
+}
 
 // A selector no glyph was found for stops acting as a mark.
-fn take_selector(f: const sfnt::Face&, b: otl::Buffer&) {
+fn take_selector(b: otl::Buffer&) {
     b.glyphs[b.at].traits &= ~otl::COMBINING as! i32;
-    take(b,sfnt::glyph(f,b.glyphs[b.at].cp));
+    otl::next(b);
 }
 
-recursive fn split(f: const sfnt::Face&, b: otl::Buffer&, cp: i64, shortest: bool) -> bool {
+fn has(f: const sfnt::Face&, plan: otl::Plan&, cp: i64) -> bool {
+    let at = look(f,plan,cp);
+    return plan.chars[at].id != 0;
+}
+
+// Whether a character comes apart into glyphs of the font, fully or as little
+// as it takes.
+recursive fn divides(f: const sfnt::Face&, cp: i64, shortest: bool) -> bool {
     let a,z = convert::split(cp);
-    if a == cp { return false; }
-    let zid = if z != 0 { sfnt::glyph(f,z) } else { 0 };
-    if z != 0 && zid == 0 { return false; }
-    let aid = sfnt::glyph(f,a);
-    if !(shortest && aid != 0) && split(f,b,a,shortest) { if z != 0 { emit(b,z,zid); } return true; }
-    if aid == 0 { return false; }
-    emit(b,a,aid);
-    if z != 0 { emit(b,z,zid); }
-    return true;
+    if a == cp || (z != 0 && sfnt::glyph(f,z) == 0) { return false; }
+    let own = sfnt::glyph(f,a) != 0;
+    return own || divides(f,a,shortest);
 }
 
-fn decompose(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&, shortest: bool) {
+recursive fn divide(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&, cp: i64, shortest: bool) {
+    let a,z = convert::split(cp);
+    if !(shortest && has(f,plan,a)) && divides(f,a,shortest) { divide(f,plan,b,a,shortest); } else { emit(f,plan,b,a); }
+    if z != 0 { emit(f,plan,b,z); }
+}
+
+fn decompose(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&, shortest: bool) {
     let cp = b.glyphs[b.at].cp as i64;
-    let id = glyph(f,plan,cp);
-    if shortest && id != 0 { take(b,id); return; }
-    if split(f,b,cp,shortest) { b.at += 1; return; }
-    if id != 0 { take(b,id); return; }
+    let id = b.glyphs[b.at].id as i64;
+    if shortest && id != 0 { otl::next(b); return; }
+    let at = look(f,plan,cp);
+    if plan.chars[at].needs&(if shortest { DIVIDE } else { DIVIDE | LOOSEN }) == 0 { otl::next(b); return; }
+    if divides(f,cp,shortest) { divide(f,plan,b,cp,shortest); b.at += 1; return; }
+    if id != 0 { otl::next(b); return; }
     let space = space_width(cp);
-    if space != 0 {
-        let blank = sfnt::glyph(f,0x20);
-        if blank != 0 { b.glyphs[b.at].space = space as! u8; take(b,blank); return; }
-    }
-    if cp == 0x2011 { take(b,sfnt::glyph(f,0x2010)); return; }
-    take(b,id);
+    if space != 0 && plan.blank != 0 { b.glyphs[b.at].space = space as! u8; take(f,plan,b,plan.blank); return; }
+    if cp == 0x2011 { take(f,plan,b,sfnt::glyph(f,0x2010)); return; }
+    otl::next(b);
 }
 
-// Choose between composed and separate accents by what the font has.
-fn normalize(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&) {
-    var simple = true;
+// Take characters apart that the font lacks, or that marks follow.
+fn loosen(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&) {
     while b.at < b.len {
         var end = b.at+1;
         while end < b.len && !combines(b.glyphs[end]) { end += 1; }
@@ -395,7 +442,6 @@ fn normalize(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&) {
             end += b.len-extra;     // room made while decomposing moves the input
         }
         if b.at >= b.len { break; }
-        simple = false;
         end = b.at+1;
         var selects = false;
         while end < b.len && combines(b.glyphs[end]) { selects = selects || is_selector(b.glyphs[end].cp); end += 1; }
@@ -406,19 +452,24 @@ fn normalize(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&) {
                 let id = sfnt::variant(f,b.glyphs[b.at].cp,b.glyphs[b.at+1].cp);
                 if id != 0 {
                     otl::merge(b,b.at,b.at+2);
-                    take(b,id);
+                    take(f,plan,b,id);
                     b.at += 1;
                 } else {
-                    take(b,sfnt::glyph(f,b.glyphs[b.at].cp));
-                    take_selector(f,b);
+                    otl::next(b);
+                    take_selector(b);
                 }
-                while b.at < end && is_selector(b.glyphs[b.at].cp) { take_selector(f,b); }
-            } else { take(b,sfnt::glyph(f,b.glyphs[b.at].cp)); }
+                while b.at < end && is_selector(b.glyphs[b.at].cp) { take_selector(b); }
+            } else { otl::next(b); }
             end += b.len-extra;
         }
     }
     otl::rewind(b);
-    if simple { return; }
+}
+
+// Choose between composed and separate accents by what the font has.
+fn normalize(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&) {
+    if b.needs&DIVIDE != 0 || b.needs&(MARKS | LOOSEN) == (MARKS | LOOSEN) { loosen(f,plan,b); }
+    if b.needs&MARKS == 0 { return; }
 
     var i: i64 = 0;
     while i < b.len {
@@ -441,26 +492,24 @@ fn normalize(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&) {
         }
         i = end;
     }
-    for j in 1..max(1,b.len-1) {
+    if b.needs&FAINT != 0 { for j in 1..max(1,b.len-1) {
         if b.glyphs[j].cp == 0x034F && (b.glyphs[j+1].order == 0 || b.glyphs[j-1].order <= b.glyphs[j+1].order) {
             b.glyphs[j].traits &= ~otl::HIDDEN as! i32;
         }
-    }
+    } }
     // Hangul syllables were put together already.
-    if b.len == 0 || plan.kind == HANGUL { return; }
+    if b.needs&COMPOSE == 0 || b.len == 0 || plan.kind == HANGUL { return; }
     otl::next(b);
     var starter: i64 = 0;
     while b.at < b.len {
         let g .= b.glyphs[b.at];
         if combines(g) && (starter == b.done-1 || b.glyphs[b.done-1].order < g.order) {
             let whole = compose(plan,b.glyphs[starter].cp,g.cp);
-            let id = if whole >= 0 { sfnt::glyph(f,whole) } else { 0 };
-            if id != 0 {
+            if whole >= 0 && has(f,plan,whole) {
                 otl::next(b);
                 otl::merge_done(b,starter,b.done);
                 b.done -= 1;
-                describe(b.glyphs[starter],whole);
-                b.glyphs[starter].id = id as! i32;
+                become(f,plan,b,b.glyphs[starter],whole);
                 continue;
             }
         }
@@ -470,7 +519,16 @@ fn normalize(f: const sfnt::Face&, plan: Plan&, b: otl::Buffer&) {
     otl::rewind(b);
 }
 
-fn compose(plan: const Plan&, a: i64, z: i64) -> i64 {
+// The character that a letter and a mark make, or -1.
+fn compose(plan: otl::Plan&, a: i64, z: i64) -> i64 {
+    let key = otl::key_of(otl::COMPOSED,a<<4 | z>>17,z&0x1FFFF);
+    let m .= plan.memo[otl::spot(plan,key)];
+    if m.key == key { return m.value as i64-1; }
+    let whole = compose_new(plan,a,z);
+    otl::remember(plan,key,(whole+1) as u64);
+    return whole;
+}
+fn compose_new(plan: const otl::Plan&, a: i64, z: i64) -> i64 {
     let c = convert::join(a,z);
     if c >= 0 || plan.kind != HEBREW || (plan.use_gpos && plan.has_mark) { return c; }
     // Presentation forms for fonts that cannot place points.
@@ -542,16 +600,21 @@ const JOINS: i16[126] = [
     0,0,0, 0,2,2, 2,2,1, 2,2,2, 2,8,5, 2,2,6,
     0,0,0, 0,2,2, 0,2,1, 0,2,2, 0,16,5, 0,2,6];
 
+fn column_of(cp: i64, joint: i64) -> i64 {
+    if cp == 0x710 { return 4; }
+    if cp == 0x715 || cp == 0x716 || cp == 0x72A || cp == 0x72F { return 5; }
+    if joint == ucd::JT_T { return TRANSPARENT; }
+    return if joint == ucd::JT_L { 1 } else if joint == ucd::JT_R { 2 } else if joint == ucd::JT_D || joint == ucd::JT_C { 3 } else { 0 };
+}
+const TRANSPARENT: i64 = 6;
+const COLUMN: i64 = 16;         // where a glyph's traits keep it
+
 fn join(b: otl::Buffer&) {
     var last: i64 = -1;
     var state: i64 = 0;
     for i in b.len {
-        let cp = b.glyphs[i].cp as i64;
-        let joint = ucd::joining(cp);
-        if joint == ucd::JT_T { continue; }
-        var column: i64 = if joint == ucd::JT_L { 1 } else if joint == ucd::JT_R { 2 } else if joint == ucd::JT_D || joint == ucd::JT_C { 3 } else { 0 };
-        if cp == 0x710 { column = 4; }
-        if cp == 0x715 || cp == 0x716 || cp == 0x72A || cp == 0x72F { column = 5; }
+        let column = b.glyphs[i].traits>>COLUMN;
+        if column == TRANSPARENT { continue; }
         let row = 18*state+3*column;
         if JOINS[row] != 0 && last >= 0 { form(b.glyphs[last],JOINS[row]); }
         form(b.glyphs[i],JOINS[row+1]);
@@ -569,12 +632,12 @@ fn form(g: otl::Glyph&, mask: i64) { g.mask = (g.mask&~FORMS | mask) as! u32; }
 
 // Thai and Lao SARA AM is a ring above, which goes under any tone marks,
 // and a following vowel.
-fn split_am(b: otl::Buffer&) {
+fn split_am(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&) {
     while b.at < b.len {
         let cp = b.glyphs[b.at].cp as i64;
         if cp != 0xE33 && cp != 0xEB3 { otl::next(b); continue; }
-        emit(b,cp-0xE33+0xE4D,0);
-        emit(b,cp-1,0);
+        emit(f,plan,b,cp-0xE33+0xE4D);
+        emit(f,plan,b,cp-1);
         b.at += 1;
         let end = b.done;
         b.glyphs[end-2].traits |= otl::CONTINUES as! i32;
@@ -597,7 +660,7 @@ fn is_tone(cp: i64) -> bool {
 
 // Conjoining jamo become a syllable when the font has it, and a syllable the
 // font lacks becomes jamo.
-fn hangul(f: const sfnt::Face&, b: otl::Buffer&) {
+fn hangul(f: const sfnt::Face&, plan: otl::Plan&, b: otl::Buffer&) {
     while b.at < b.len {
         let cp = b.glyphs[b.at].cp as i64;
         if cp >= 0x1100 && cp < 0x1160 && b.at+1 < b.len {
@@ -608,9 +671,9 @@ fn hangul(f: const sfnt::Face&, b: otl::Buffer&) {
             let n: i64 = if t != 0 { 3 } else { 2 };
             var whole = convert::join(cp,v);
             if whole >= 0 && t != 0 { whole = convert::join(whole,t); }
-            if whole >= 0 && sfnt::glyph(f,whole) != 0 {
+            if whole >= 0 && has(f,plan,whole) {
                 otl::merge(b,b.at,b.at+n);
-                emit(b,whole,0);
+                emit(f,plan,b,whole);
                 b.at += n;
                 continue;
             }
@@ -624,24 +687,24 @@ fn hangul(f: const sfnt::Face&, b: otl::Buffer&) {
         if convert::is_syllable(cp) {
             let t: i64 = if (cp-0xAC00)%28 == 0 && b.at+1 < b.len { b.glyphs[b.at+1].cp } else { 0 };
             let whole = if t > 0x11A7 && t < 0x11C3 { convert::join(cp,t) } else { -1 };
-            if whole >= 0 && sfnt::glyph(f,whole) != 0 {
+            if whole >= 0 && has(f,plan,whole) {
                 otl::merge(b,b.at,b.at+2);
-                emit(b,whole,0);
+                emit(f,plan,b,whole);
                 b.at += 2;
                 continue;
             }
-            let own = sfnt::glyph(f,cp) != 0;
+            let own = has(f,plan,cp);
             let final = t >= 0x11A8 && t <= 0x11FF;
             if !own || final {
                 var lv = cp;
                 var tail: i64 = 0;
                 if (cp-0xAC00)%28 != 0 { let x,y = convert::split(cp); lv = x; tail = y; }
                 let l,v = convert::split(lv);
-                if sfnt::glyph(f,l) != 0 && sfnt::glyph(f,v) != 0 && (tail == 0 || sfnt::glyph(f,tail) != 0) {
+                if has(f,plan,l) && has(f,plan,v) && (tail == 0 || has(f,plan,tail)) {
                     let from = b.done;
-                    emit(b,l,0); b.glyphs[b.done-1].mask |= LJMO as! u32;
-                    emit(b,v,0); b.glyphs[b.done-1].mask |= VJMO as! u32;
-                    if tail != 0 { emit(b,tail,0); b.glyphs[b.done-1].mask |= TJMO as! u32; }
+                    emit(f,plan,b,l); b.glyphs[b.done-1].mask |= LJMO as! u32;
+                    emit(f,plan,b,v); b.glyphs[b.done-1].mask |= VJMO as! u32;
+                    if tail != 0 { emit(f,plan,b,tail); b.glyphs[b.done-1].mask |= TJMO as! u32; }
                     b.at += 1;
                     if final { b.glyphs[b.at].mask |= TJMO as! u32; otl::next(b); }
                     otl::merge_done(b,from,b.done);
@@ -654,9 +717,9 @@ fn hangul(f: const sfnt::Face&, b: otl::Buffer&) {
     otl::rewind(b);
 }
 
-fn fractions(b: otl::Buffer&, plan: const Plan&) {
+fn fractions(b: otl::Buffer&, plan: const otl::Plan&) {
     if plan.found&FRAC == 0 && (plan.found&NUMR == 0 || plan.found&DNOM == 0) { return; }
-    let rtl = plan.options.rtl;
+    let rtl = plan.rtl;
     for i in b.len {
         if b.glyphs[i].cp != 0x2044 { continue; }
         var start = i;
@@ -677,91 +740,105 @@ fn fractions(b: otl::Buffer&, plan: const Plan&) {
 // instance by its offset in the source text, and must not decrease. Glyphs
 // land in b.glyphs[..b.len] from left to right. The font and coordinates must
 // be the ones the plan was prepared with.
-fn shape(f: const sfnt::Face&, coords: const i32[:], plan: Plan&, text: const u32[:], clusters: const i32[:], b: otl::Buffer&) {
-    b.glyphs.clear();
-    b.done = 0; b.at = 0; b.serial = 0; b.known = false;
+fn shape(f: const sfnt::Face&, coords: const i32[:], plan: otl::Plan&, text: const u32[:], clusters: const i32[:], b: otl::Buffer&) {
+    if otl::too_much(plan) { otl::forget(f,plan); }
+    b.done = 0; b.at = 0; b.serial = 0; b.hangs = false;
     b.len = text.len;
     b.budget = max(16384,text.len*1024);
     b.work = max(1<<22,text.len*16384);
     b.limit = max(16384,text.len*64);
-    for cp,i in text {
-        var g = otl::Glyph {cluster:clusters[i],mask:ALL as! u32};
-        describe(g,cp);
-        // Sequences that must not be divided share a cluster.
-        if i > 0 && !otl::trait(g,otl::CONTINUES) {
-            if cp >= 0x1F3FB && cp <= 0x1F3FF { g.traits |= otl::CONTINUES as! i32; }
-            else if cp == 0x200D { g.traits |= otl::CONTINUES as! i32; }
-            else if text[i-1] == 0x200D && ucd::has(cp,ucd::PICTOGRAPHIC) { g.traits |= otl::CONTINUES as! i32; }
-            else if (cp >= 0xFF9E && cp <= 0xFF9F) || (cp >= 0xE0020 && cp <= 0xE007F) { g.traits |= otl::CONTINUES as! i32; }
-            else if cp >= 0x1F1E6 && cp <= 0x1F1FF && text[i-1] >= 0x1F1E6 && text[i-1] <= 0x1F1FF &&
-                !otl::trait(b.glyphs[i-1],otl::CONTINUES) { g.traits |= otl::CONTINUES as! i32; }
-        }
-        b.glyphs.push(g);
+    if b.glyphs.len < b.len { b.glyphs.resize(b.len,otl::Glyph {}); }
+    var needs: i64 = 0;
+    for &g,i in b.glyphs[..text.len] {
+        var at = look(f,plan,text[i]);
+        let mask = plan.chars[at].mask;
+        let shown = plan.chars[at].shown as i64;
+        if shown != text[i] { at = look(f,plan,shown); }
+        let c .= plan.chars[at];
+        needs |= c.needs;
+        g = otl::Glyph {id:c.id,slot:c.slot,cp:c.cp,cluster:clusters[i],mask:mask,traits:c.traits,
+                        kind:c.kind,mark_class:c.mark_class,order:c.order};
     }
+    b.needs = needs;
+    b.faint = needs&FAINT != 0;
+    if needs&GROUP != 0 { group(text,b); }
+    if needs&(GROUP | MARKS) != 0 { gather_marks(b); }
+    if needs&AM != 0 { split_am(f,plan,b); }
+    if needs&JAMO != 0 { hangul(f,plan,b); }
+    if b.needs&(MARKS | DIVIDE) != 0 { normalize(f,plan,b); }
+    if needs&SLASH != 0 { fractions(b,plan); }
+    if plan.kind == ARABIC { join(b); }
+
+    if plan.substitutions > 0 {
+        otl::survey(plan,b);
+        var pass = otl::Pass {table:f.gsub,placing:false,backward:plan.rtl,coords:coords};
+        otl::sweep(f,plan,pass,b,0,plan.substitutions);
+    }
+    place(f,coords,plan,b);
+    if plan.rtl { reverse(b.glyphs[..b.len]); }
+}
+
+// Sequences that must not be divided share a cluster.
+fn group(text: const u32[:], b: otl::Buffer&) {
+    for i in 1..text.len {
+        let g .= b.glyphs[i];
+        let cp = text[i] as i64;
+        if !otl::trait(g,otl::CONTINUES) && ((cp >= 0x1F3FB && cp <= 0x1F3FF) || cp == 0x200D ||
+            (text[i-1] == 0x200D && ucd::has(cp,ucd::PICTOGRAPHIC)) ||
+            (cp >= 0xFF9E && cp <= 0xFF9F) || (cp >= 0xE0020 && cp <= 0xE007F) ||
+            (cp >= 0x1F1E6 && cp <= 0x1F1FF && text[i-1] >= 0x1F1E6 && text[i-1] <= 0x1F1FF && !otl::trait(b.glyphs[i-1],otl::CONTINUES))) {
+            g.traits |= otl::CONTINUES as! i32;
+        }
+    }
+}
+fn gather_marks(b: otl::Buffer&) {
     var i: i64 = 0;
     while i < b.len {
         var end = i+1;
         while end < b.len && otl::trait(b.glyphs[end],otl::CONTINUES) { end += 1; }
-        otl::merge(b,i,end);
+        if end > i+1 { otl::merge(b,i,end); }
         i = end;
     }
-    if plan.options.rtl {
-        for &g in b.glyphs[..b.len] {
-            let m = ucd::mirror(g.cp);
-            if m != g.cp && sfnt::glyph(f,m) != 0 { g.cp = m as! i32; } else { g.mask |= RTLM as! u32; }
-        }
-    }
-    if plan.kind == THAI { split_am(b); }
-    if plan.kind == HANGUL { hangul(f,b); }
-    normalize(f,plan,b);
-    fractions(b,plan);
-    if plan.kind == ARABIC { join(b); }
-
-    let classes = otl::has_classes(f);
-    for &g in b.glyphs[..b.len] {
-        if classes { otl::classify(f,g); }
-        else { g.kind = (if ucd::category(g.cp) == ucd::GC_MN && !otl::trait(g,otl::IGNORABLE) { otl::MARK } else { otl::BASE }) as! u8; }
-    }
-    var p = otl::Pass {table:f.gsub,placing:false,backward:plan.options.rtl,coords:coords};
-    for s in plan.substitutions {
-        p.mask = s.mask; p.alternate = s.value; p.skip_zwnj = s.zwnj; p.skip_zwj = s.zwj;
-        otl::apply(f,p,b,s.lookup,plan.filters[s.filter..s.filter+s.filters]);
-    }
-    place(f,coords,plan,b);
-    if plan.options.rtl { reverse(b.glyphs[..b.len]); }
 }
 
-fn place(f: const sfnt::Face&, coords: const i32[:], plan: Plan&, b: otl::Buffer&) {
-    let backward = plan.options.rtl;
+fn new_advance(f: const sfnt::Face&, id: i64, coords: const i32[:]) -> i64 {
+    var work = outline::Work {};
+    return outline::advance(f,id,coords,work);
+}
+
+fn place(f: const sfnt::Face&, coords: const i32[:], plan: otl::Plan&, b: otl::Buffer&) {
+    var marks = false;
     for &g in b.glyphs[..b.len] {
-        g.advance = advance(f,coords,plan,g.id) as! i32;
+        let known .= plan.known[g.slot];
+        if known.advance == otl::UNSET { known.advance = new_advance(f,g.id,coords) as! i32; }
+        g.advance = known.advance;
         if g.space != 0 && !otl::trait(g,otl::LIGATED) { g.advance = space_advance(f,coords,g.space,g.advance) as! i32; }
+        marks = marks || g.kind&otl::MARK != 0;
     }
-    var p = otl::Pass {table:f.gpos,placing:true,backward:backward,coords:coords};
-    if plan.use_gpos {
-        for s in plan.positions { p.mask = s.mask; p.skip_zwnj = s.zwnj; p.skip_zwj = s.zwj; otl::apply(f,p,b,s.lookup,plan.filters[s.filter..s.filter+s.filters]); }
+    if plan.use_gpos && plan.steps.len > plan.substitutions {
+        otl::survey(plan,b);
+        var pass = otl::Pass {table:f.gpos,placing:true,backward:plan.rtl,coords:coords};
+        otl::sweep(f,plan,pass,b,plan.substitutions,plan.steps.len);
     }
-    if plan.use_kern { if backward { reverse(b.glyphs[..b.len]); } kern(f,b); if backward { reverse(b.glyphs[..b.len]); } }
+    if plan.use_kern { if plan.rtl { reverse(b.glyphs[..b.len]); } kern(f,b); if plan.rtl { reverse(b.glyphs[..b.len]); } }
     // Marks take no room of their own.
-    let shift = !plan.use_gpos && !backward;
-    if plan.kind != HANGUL {
+    if marks && plan.kind != HANGUL {
+        let shift = !plan.use_gpos && !plan.rtl;
         for &g in b.glyphs[..b.len] {
             if g.kind&otl::MARK == 0 { continue; }
             if shift { g.x -= g.advance; }
             g.advance = 0;
         }
     }
-    let blank = sfnt::glyph(f,0x20);
-    for &g in b.glyphs[..b.len] {
-        if otl::trait(g,otl::IGNORABLE) && !otl::trait(g,otl::SUBSTITUTED) { g.advance = 0; g.x = 0; }
-    }
-    otl::settle(b,p);
-    if !plan.use_gpos && plan.kind != HANGUL && plan.kind != THAI { stack_marks(f,coords,backward,b); }
+    if b.faint { for &g in b.glyphs[..b.len] { if otl::invisible(g) { g.advance = 0; g.x = 0; } } }
+    if b.hangs { otl::settle(b,plan.rtl); }
+    if b.needs&MARKS != 0 && !plan.use_gpos && plan.kind != HANGUL && plan.kind != THAI { stack_marks(f,coords,plan,b); }
+    if !b.faint { return; }
     var n: i64 = 0;
     for i in b.len {
-        if otl::trait(b.glyphs[i],otl::IGNORABLE) && !otl::trait(b.glyphs[i],otl::SUBSTITUTED) {
-            if blank == 0 { continue; }
-            b.glyphs[i].id = blank as! i32;
+        if otl::invisible(b.glyphs[i]) {
+            if plan.blank == 0 { continue; }
+            b.glyphs[i].id = plan.blank as! i32;
         }
         if n != i { b.glyphs[n] = b.glyphs[i]; }
         n += 1;
@@ -774,10 +851,10 @@ fn space_advance(f: const sfnt::Face&, coords: const i32[:], space: i64, own: i6
     if space == FOUR_EIGHTEENTHS { return f.units*4/18; }
     if space == NARROW { return own/2; }
     if space == FIGURE {
-        for c in 10 { let g = sfnt::glyph(f,'0'+c); if g != 0 { return outline::advance(f,g,coords); } }
+        for c in 10 { let g = sfnt::glyph(f,'0'+c); if g != 0 { return new_advance(f,g,coords); } }
     }
     if space == POINT {
-        for c in ['.',','] { let g = sfnt::glyph(f,c); if g != 0 { return outline::advance(f,g,coords); } }
+        for c in ['.',','] { let g = sfnt::glyph(f,c); if g != 0 { return new_advance(f,g,coords); } }
     }
     return own;
 }
@@ -808,17 +885,24 @@ fn mark_side(cp: i64, order: i64) -> i64 {
     return order;
 }
 
-fn box_of(f: const sfnt::Face&, id: i64, coords: const i32[:], path: cff::Segment[>..]&) -> outline::Box, bool {
-    path.clear();
-    let ok = outline::draw(f,id,coords,path);
-    var box = outline::bounds(path);
-    box.left = floor(box.left); box.bottom = floor(box.bottom); box.right = ceil(box.right); box.top = ceil(box.top);
-    return box, ok;
+// The place in plan.boxes of a glyph's extents.
+fn box_of(f: const sfnt::Face&, plan: otl::Plan&, g: const otl::Glyph&, coords: const i32[:]) -> i64 {
+    let slot = g.slot as i64;
+    if plan.known[slot].box < 0 {
+        var path: cff::Segment[>..] = [];
+        var work = outline::Work {};
+        let drawn = outline::draw(f,g.id,coords,work,path);
+        let b = outline::bounds(path);
+        plan.known[slot].box = plan.boxes.len as! i32;
+        plan.boxes.push(otl::Box {drawn:drawn,left:sfnt::whole(floor(b.left)) as! i32,bottom:sfnt::whole(floor(b.bottom)) as! i32,
+                                  right:sfnt::whole(ceil(b.right)) as! i32,top:sfnt::whole(ceil(b.top)) as! i32});
+    }
+    return plan.known[slot].box;
 }
 
 // Place marks around their letters by the glyphs' extents.
-fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: otl::Buffer&) {
-    var path: cff::Segment[>..] = [];
+fn stack_marks(f: const sfnt::Face&, coords: const i32[:], plan: otl::Plan&, b: otl::Buffer&) {
+    let backward = plan.rtl;
     let gap = f.units/16;
     var i: i64 = 0;
     while i < b.len {
@@ -828,13 +912,14 @@ fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: ot
         while i < b.len && (combines(b.glyphs[i]) || otl::trait(b.glyphs[i],otl::IGNORABLE)) { i += 1; }
         if i == base+1 { continue; }
         let letter .= b.glyphs[base];
-        let own, ok = box_of(f,letter.id,coords,path);
-        if !ok { continue; }
+        let own_at = box_of(f,plan,letter,coords);
+        let own = plan.boxes[own_at];
+        if !own.drawn { continue; }
         let parts: i64 = if letter.whole { letter.part } else { 1 };
-        let top = sfnt::whole(own.top) + letter.y;
-        let bottom = sfnt::whole(own.bottom) + letter.y;
+        let top = own.top as i64+letter.y;
+        let bottom = own.bottom as i64+letter.y;
         var up = top; var down = bottom;
-        var left: i64 = 0; let advance = outline::advance(f,letter.id,coords); var width = advance;
+        var left: i64 = 0; let advance = plan.known[letter.slot].advance as i64; var width = advance;
         var last_part: i64 = -1; var last_side: i64 = 255;
         var offset: i64 = if backward { 0 } else { -letter.advance };
         for j in base+1..i {
@@ -854,10 +939,11 @@ fn stack_marks(f: const sfnt::Face&, coords: const i32[:], backward: bool, b: ot
                 }
             }
             if side != last_side { last_side = side; up = top; down = bottom; }
-            let mark, drawn = box_of(f,g.id,coords,path);
-            if drawn {
-                let from = sfnt::whole(mark.left); let size = sfnt::whole(mark.right) - from;
-                let low = sfnt::whole(mark.bottom); let high = sfnt::whole(mark.top);
+            let mark_at = box_of(f,plan,g,coords);
+            let mark = plan.boxes[mark_at];
+            if mark.drawn {
+                let from = mark.left as i64; let size = mark.right-from;
+                let low = mark.bottom as i64; let high = mark.top as i64;
                 g.x = (if side == 233 || side == 234 { left+(if backward { 0 } else { width })-size/2-from }
                     else if side == 200 || side == 218 || side == 228 { left-from }
                     else if side == 216 || side == 222 || side == 232 { left+width-size-from }

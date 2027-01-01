@@ -95,11 +95,11 @@ def cff(top):
     return start+index(top+chars)+u16(0, 0)+index(b"\x0e")
 
 
-def gsub(kind, subtable, lookups):
-    """The same lookup many times over, as the ccmp feature of every script."""
+def gsub(kind, subtable, lookups, copies=1, feature=b"ccmp"):
+    """The same lookup many times over, as a feature of every script."""
     scripts = u16(1)+b"DFLT"+u16(8, 4, 0, 0, 0xFFFF, 1, 0)
-    features = u16(1)+b"ccmp"+u16(8, 0, lookups, *range(lookups))
-    table = u16(kind, 0, 1, 8)+subtable
+    features = u16(1)+feature+u16(8, 0, lookups, *range(lookups))
+    table = u16(kind, 0, copies, *[6+2*copies]*copies)+subtable
     start = 2+2*lookups
     return u16(1, 0, 10, 10+len(scripts), 10+len(scripts)+len(features))+scripts+features+u16(lookups, *[start]*lookups)+table
 
@@ -108,6 +108,7 @@ def hostile():
     plain = fetch.font("noto", "NotoSansThai-Regular.ttf").read_bytes()
     charstrings = fetch.font("garuda", "Garuda.otf").read_bytes()
     letter = 1
+    thai = plain
     # A character map that sends every ASCII character to one glyph.
     plain = with_table(plain, b"cmap", u16(0, 1, 3, 10, 0, 12, 13, 0, 0, 28, 0, 0, 0, 1, 0, 0x20, 0, 0x7E, 0, letter))
     huge = b"\x1e\x9b\x18\xff"                   # the real number 9E18
@@ -116,6 +117,23 @@ def hostile():
     copies = u16(1, 8+6002, 1, 8, 3000, *[letter]*3000)+first
     rules = 30000
     ligatures = u16(1, 8, 1, 14)+first+u16(rules, *[2+2*rules]*rules, letter, 2, letter+1)
+    # Class rules with as many different branches as fit, none of which match.
+    many = 3500
+    classes = u16(2, 1, letter, letter, 1)
+    chains = b"".join(u16(0, 5, 1, 1, 1, 2+k, 0, 0) for k in range(many))
+    chained = u16(2, 16, 22, 22, 22, 2, 0, 32)+first+classes+u16(many, *[2+2*many+16*k for k in range(many)])+chains
+    # Long class rules that only fail at their last glyph, so that a search of
+    # their tree goes down every branch.
+    long = [u16(1+k, *[1]*k, 1, 64-k, *[1]*(63-k), 2, 0) for k in range(63)]
+    long += [u16(64-k, *[1]*(63-k), 2, 1+c, *[1]*c, k, *[1]*k, 0) for c in range(1, 12) for k in range(0, 64, 3)]
+    places = [2+2*len(long)+sum(map(len, long[:k])) for k in range(len(long))]
+    deep = u16(2, 16, 22, 22, 22, 2, 0, 32)+first+classes+u16(len(long), *places)+b"".join(long)
+    # Rules that run their own lookup again at each of their glyphs.
+    again = u16(3, 8, 8, *[6+2*8+4*8]*8, *[x for k in range(8) for x in (k, 0)])+first
+    # A pair that is never found, in as many subtables as there can be.
+    pair = u16(1, 12, 4, 0, 1, 18)+first+u16(1, letter+1, 5)
+    everything = [*range(0x20, 0x7F), *range(0xA0, 0x250), *range(0xE00, 0xE5C)]
+    alternate = u16(1, 6, 0)+u16(2, 1, 0, 0xFFFF, 0)     # every glyph stays as it is
     outline = ask(3, 0, [0])
     fonts = [
         ("CFF private dictionary at 9E18", with_table(charstrings, b"CFF ", cff(huge+huge+b"\x12")), outline),
@@ -124,6 +142,12 @@ def hostile():
         ("glyphs that multiply", with_table(plain, b"GSUB", gsub(2, copies, 2)), text("Latn", 0, "A")),
         ("glyphs that multiply in many lookups", with_table(plain, b"GSUB", gsub(2, copies, 500)), text("Latn", 0, "A"*50)),
         ("ligatures that never match", with_table(plain, b"GSUB", gsub(4, ligatures, 400)), text("Latn", 0, "A"*3000)),
+        ("class rules that never match", with_table(plain, b"GSUB", gsub(6, chained, 400)), text("Latn", 0, "A"*3000)),
+        ("long class rules that fail at the end", with_table(plain, b"GSUB", gsub(6, deep, 400)), text("Latn", 0, "A"*3000)),
+        ("rules that run themselves", with_table(plain, b"GSUB", gsub(5, again, 400)), text("Latn", 0, "A"*3000)),
+        ("pairs in many subtables", with_table(plain, b"GPOS", gsub(2, pair, 300, 5000, b"kern")), text("Latn", 0, "A"*3000)),
+        ("more to learn of each glyph than fits", with_table(thai, b"GSUB", gsub(1, alternate, 8000)),
+         text("Latn", 0, "".join(map(chr, everything))*20)*3),
     ]
     checks.equal("hostile fonts", [(what, 0, status_of(font, asks)) for what, font, asks in fonts])
 

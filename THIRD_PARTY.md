@@ -6,5 +6,5 @@
 | HarfBuzz | `layout.goose` and `shape.goose` follow its behavior and the structure of its shapers, including its Arabic joining table, mark ordering and fallback mark placement | [MIT](licenses/harfbuzz-MIT/LICENSE) |
 | Pen | The CFF index and dictionary readers follow Pen's | [MIT](licenses/pen-MIT/LICENSE) |
 
-The tests also download HarfBuzz (through uharfbuzz) and Debian packages of
-fonts and Unicode data. None of that is part of the library.
+The tests also download HarfBuzz (its source, and through uharfbuzz) and Debian
+packages of fonts and Unicode data. None of that is part of the library.
