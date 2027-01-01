@@ -122,6 +122,12 @@ def hostile():
     classes = u16(2, 1, letter, letter, 1)
     chains = b"".join(u16(0, 5, 1, 1, 1, 2+k, 0, 0) for k in range(many))
     chained = u16(2, 16, 22, 22, 22, 2, 0, 32)+first+classes+u16(many, *[2+2*many+16*k for k in range(many)])+chains
+    # Long class rules that only fail at their last glyph, so that a search of
+    # their tree goes down every branch.
+    long = [u16(1+k, *[1]*k, 1, 64-k, *[1]*(63-k), 2, 0) for k in range(63)]
+    long += [u16(64-k, *[1]*(63-k), 2, 1+c, *[1]*c, k, *[1]*k, 0) for c in range(1, 12) for k in range(0, 64, 3)]
+    places = [2+2*len(long)+sum(map(len, long[:k])) for k in range(len(long))]
+    deep = u16(2, 16, 22, 22, 22, 2, 0, 32)+first+classes+u16(len(long), *places)+b"".join(long)
     # Rules that run their own lookup again at each of their glyphs.
     again = u16(3, 8, 8, *[6+2*8+4*8]*8, *[x for k in range(8) for x in (k, 0)])+first
     # A pair that is never found, in as many subtables as there can be.
@@ -137,6 +143,7 @@ def hostile():
         ("glyphs that multiply in many lookups", with_table(plain, b"GSUB", gsub(2, copies, 500)), text("Latn", 0, "A"*50)),
         ("ligatures that never match", with_table(plain, b"GSUB", gsub(4, ligatures, 400)), text("Latn", 0, "A"*3000)),
         ("class rules that never match", with_table(plain, b"GSUB", gsub(6, chained, 400)), text("Latn", 0, "A"*3000)),
+        ("long class rules that fail at the end", with_table(plain, b"GSUB", gsub(6, deep, 400)), text("Latn", 0, "A"*3000)),
         ("rules that run themselves", with_table(plain, b"GSUB", gsub(5, again, 400)), text("Latn", 0, "A"*3000)),
         ("pairs in many subtables", with_table(plain, b"GPOS", gsub(2, pair, 300, 5000, b"kern")), text("Latn", 0, "A"*3000)),
         ("more to learn of each glyph than fits", with_table(thai, b"GSUB", gsub(1, alternate, 8000)),

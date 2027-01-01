@@ -963,7 +963,7 @@ fn kern(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: Buffer&, w: i64, b
         let row .= p.rows[g.slot*p.width+w];
         let z .= b.glyphs[i+1];
         i += 1;
-        if row.bits&bit == 0 || g.mask&z.mask&pass.mask == 0 { continue; }
+        if row.bits&bit == 0 || g.mask&pass.mask == 0 || z.mask&pass.mask == 0 { continue; }
         let c .= p.cells[cell_at(row,bit)];
         b.work -= c.count;
         if b.work < 0 { break; }
@@ -1132,7 +1132,7 @@ fn branch(p: Plan&, from: i64, side: i64, want: i64) -> i64 {
 
 // The first rule of a tree that the glyphs around the current one match. It
 // is `size` when none does, and -1 when an invisible glyph makes that hard.
-fn search(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: const Buffer&, list: const List&) -> i64 {
+fn search(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: Buffer&, list: const List&) -> i64 {
     let r = p.rules[list.first];
     var best: i64 = list.size;
     var trunk: i64 = list.root;
@@ -1142,6 +1142,8 @@ fn search(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: const Buffer&, l
         var n = trunk;
         var j = i;
         loop {
+            b.work -= 1;
+            if b.work < 0 { return list.size; }
             let node = p.nodes[n];
             if node.rule >= 0 { best = min(best,node.rule); }
             if node.sides&(1<<BEHIND) != 0 {
@@ -1171,11 +1173,12 @@ fn search(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: const Buffer&, l
     return best;
 }
 
-fn search_behind(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: const Buffer&, r: const Rule&, from: i64) -> i64 {
+fn search_behind(f: const sfnt::Face&, p: Plan&, pass: const Pass&, b: Buffer&, r: const Rule&, from: i64) -> i64 {
     var best = 1<<32;
     var n = from;
     var i = b.done;
     while p.nodes[n].sides&(1<<BEHIND) != 0 {
+        b.work -= 1;
         i -= 1;
         while i >= 0 && !seen(f,p,pass,b.glyphs[i]) { i -= 1; }
         if i < 0 { break; }
@@ -1230,7 +1233,6 @@ recursive fn context(f: const sfnt::Face&, p: Plan&, pass: Pass&, b: Buffer&, ce
     if reverse && pass.depth > 0 { return false; }
     var i: i64 = 0;
     if list.root >= 0 {
-        b.work -= 1;
         i = search(f,p,pass,b,list);
         if i == size { return false; }
         // Only the components of ligatures can still rule it out.
@@ -1264,6 +1266,7 @@ recursive fn context(f: const sfnt::Face&, p: Plan&, pass: Pass&, b: Buffer&, ce
 
 // Match a contextual rule and run the lookups it names.
 recursive fn rule(f: const sfnt::Face&, p: Plan&, pass: Pass&, b: Buffer&, r: const Rule&) -> bool {
+    b.work -= r.back+r.count+r.ahead;
     if !backtrack(f,p,pass,b,r) { return false; }
     var m = Match {};
     if !input(f,p,pass,b,r.count,r.how,r.middle,r.input_at,m) || !lookahead(f,p,pass,b,m.end,r) { return false; }
