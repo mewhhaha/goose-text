@@ -27,9 +27,9 @@ unpack() {
 
 goosew=${GOOSEW:-}
 if [[ -z "$goosew" ]]; then
-    pkg=goose-to-wasm-v2026.6-39-linux-x64
-    sha=643527c1bb8d3341c37cb0888b392337433d6478f106ddb5172ba13db691d7e6
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-39/$pkg.tar.gz" "$sha"
+    pkg=goose-to-wasm-v2026.6-40-linux-x64
+    sha=a403f6e2a02e4fdeb5cc3b96187b6ff8bf26b0457ecd24e3dfb529a75a01b5d0
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-40/$pkg.tar.gz" "$sha"
     goosew="build/tools/$sha/$pkg/bin/goosew"
 fi
 wtime=${WTIME_AOT:-}
